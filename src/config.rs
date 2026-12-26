@@ -2,6 +2,8 @@
 //! every identity needs its Kavita key, and every key needs its identity.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -26,6 +28,7 @@ const KEY_PREFIX: &str = "KAVITA_MCP_KEY_";
 const MAX_ADMIN_NAME: usize = 64;
 
 pub use crate::locale::Language;
+use crate::sent::Windows;
 
 #[derive(Clone)]
 pub struct Identity {
@@ -134,6 +137,10 @@ pub struct Config {
     pub kavita_url: String,
     pub identities: Vec<Identity>,
     pub send_size_limit: u64,
+    /// Where recent sends are remembered across a restart; `None` keeps them in memory only.
+    pub sent_file: Option<PathBuf>,
+    /// How long a repeat of a send is held back.
+    pub resend: Windows,
 }
 
 impl std::fmt::Debug for Config {
@@ -143,6 +150,8 @@ impl std::fmt::Debug for Config {
             .field("kavita_url", &self.kavita_url)
             .field("identities", &self.identities)
             .field("send_size_limit", &self.send_size_limit)
+            .field("sent_file", &self.sent_file)
+            .field("resend", &self.resend)
             .finish()
     }
 }
@@ -206,11 +215,30 @@ impl Config {
                 ))
             })?,
         };
+        let seconds = |k: &str, default: Duration| match get(k) {
+            None => Ok(default),
+            Some(v) => v
+                .parse()
+                .map(Duration::from_secs)
+                .map_err(|_| err(format!("{k}={v:?} is not a number of seconds"))),
+        };
+        let defaults = Windows::default();
+        let resend = Windows {
+            cooldown: seconds("KAVITA_MCP_RESEND_COOLDOWN_SECONDS", defaults.cooldown)?,
+            explicit: seconds("KAVITA_MCP_RESEND_WINDOW_SECONDS", defaults.explicit)?,
+        };
+        if resend.cooldown > resend.explicit {
+            return Err(err(
+                "KAVITA_MCP_RESEND_COOLDOWN_SECONDS is longer than KAVITA_MCP_RESEND_WINDOW_SECONDS",
+            ));
+        }
         Ok(Self {
             addr: get("KAVITA_MCP_ADDR").unwrap_or_else(|| "0.0.0.0:8080".to_string()),
             kavita_url: required("KAVITA_URL")?.trim_end_matches('/').to_string(),
             identities,
             send_size_limit,
+            sent_file: get("KAVITA_MCP_SENT_FILE").map(PathBuf::from),
+            resend,
         })
     }
 }
@@ -254,10 +282,38 @@ mod tests {
         assert_eq!(c.addr, "0.0.0.0:8080");
         assert_eq!(c.kavita_url, "https://kavita.example.org");
         assert_eq!(c.send_size_limit, 26_214_400);
+        assert_eq!(c.sent_file, None);
         assert_eq!(c.identities[1].profile, "alice");
         assert_eq!(c.identities[1].language, Language::parse("fr").unwrap());
         assert_eq!(c.identities[1].libraries, vec!["Fiction".to_string()]);
         assert_eq!(c.identities[1].kavita_key, "key-alice");
+    }
+
+    #[test]
+    fn the_sent_file_is_read_from_its_variable() {
+        let mut v = vars(&file("sent", &two_people()));
+        v.insert("KAVITA_MCP_SENT_FILE".into(), "/data/sent.json".into());
+        assert_eq!(
+            Config::from_vars(&v).unwrap().sent_file,
+            Some(PathBuf::from("/data/sent.json"))
+        );
+    }
+
+    #[test]
+    fn the_resend_windows_default_to_five_minutes_and_a_day_and_can_be_set() {
+        let mut v = vars(&file("resend", &two_people()));
+        let windows = |cooldown, explicit| Windows {
+            cooldown: Duration::from_secs(cooldown),
+            explicit: Duration::from_secs(explicit),
+        };
+        assert_eq!(Config::from_vars(&v).unwrap().resend, windows(300, 86_400));
+        v.insert("KAVITA_MCP_RESEND_COOLDOWN_SECONDS".into(), "60".into());
+        v.insert("KAVITA_MCP_RESEND_WINDOW_SECONDS".into(), "3600".into());
+        assert_eq!(Config::from_vars(&v).unwrap().resend, windows(60, 3600));
+        for bad in ["-1", "5m", "3601"] {
+            v.insert("KAVITA_MCP_RESEND_COOLDOWN_SECONDS".into(), bad.into());
+            assert!(Config::from_vars(&v).is_err(), "{bad} accepted");
+        }
     }
 
     #[test]

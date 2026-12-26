@@ -8,6 +8,7 @@ use kavita_mcp::handles::Handles;
 use kavita_mcp::http::{build_router, App};
 use kavita_mcp::kavita::Kavita;
 use kavita_mcp::metrics::Metrics;
+use kavita_mcp::sent::Sent;
 use tracing_subscriber::EnvFilter;
 
 /// A cold Kavita (one woken on demand by a proxy) plus an SMTP send of up to 25 MB.
@@ -29,10 +30,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let config = Config::from_vars(&std::env::vars().collect())?;
+    let sent = match config.sent_file {
+        Some(file) => Sent::open(file.clone(), config.resend)
+            .map_err(|e| format!("KAVITA_MCP_SENT_FILE {}: {e}", file.display()))?,
+        None => {
+            tracing::warn!("KAVITA_MCP_SENT_FILE is unset: a restart forgets what was sent");
+            Sent::in_memory(config.resend)
+        }
+    };
     let app = Arc::new(App {
         kavita: Kavita::new(&config.kavita_url, KAVITA_TIMEOUT),
         metrics: Metrics::new(),
         handles: Handles::default(),
+        sent,
         send_size_limit: config.send_size_limit,
         identities: config.identities,
     });

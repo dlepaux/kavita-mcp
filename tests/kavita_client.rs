@@ -166,7 +166,7 @@ async fn an_undecodable_body_is_refused_not_a_panic() {
 }
 
 #[tokio::test]
-async fn no_answer_in_time_is_unreachable() {
+async fn no_answer_in_time_is_told_from_no_connection() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/api/Device"))
@@ -180,7 +180,7 @@ async fn no_answer_in_time_is_unreachable() {
     let k = Kavita::new(&server.uri(), Duration::from_millis(100));
     assert!(matches!(
         k.devices("key-a").await,
-        Err(KavitaError::Unreachable)
+        Err(KavitaError::Unanswered)
     ));
     let closed = Kavita::new("http://127.0.0.1:9", Duration::from_secs(1));
     assert!(matches!(

@@ -10,7 +10,10 @@ use serde_json::json;
 
 #[derive(Debug)]
 pub enum KavitaError {
+    /// The request never got there.
     Unreachable,
+    /// The request went out and no answer came back: whatever it asked for may have happened.
+    Unanswered,
     Http5xx,
     KeyRejected,
     /// Any other non-2xx, or a body that does not decode. The text is for the log only, never shown.
@@ -21,7 +24,7 @@ impl KavitaError {
     #[must_use]
     pub fn kind(&self) -> &'static str {
         match self {
-            Self::Unreachable => "unreachable",
+            Self::Unreachable | Self::Unanswered => "unreachable",
             Self::Http5xx => "http_5xx",
             Self::KeyRejected => "key_rejected",
             Self::Refused(_) => "kavita_refused",
@@ -181,12 +184,20 @@ impl Kavita {
         if let Some(b) = body {
             req = req.json(&b);
         }
-        let resp = req.send().await.map_err(|_| KavitaError::Unreachable)?;
+        let resp = req.send().await.map_err(|e| {
+            if e.is_connect() || e.is_builder() {
+                KavitaError::Unreachable
+            } else {
+                KavitaError::Unanswered
+            }
+        })?;
         let status = resp.status();
-        let text = resp.text().await.map_err(|_| KavitaError::Unreachable)?;
+        let text = resp.text().await.map_err(|_| KavitaError::Unanswered)?;
         match status {
             s if s.is_success() => Ok(text),
             StatusCode::UNAUTHORIZED => Err(KavitaError::KeyRejected),
+            // A proxy in front of Kavita gave up waiting; Kavita itself may still be working.
+            StatusCode::GATEWAY_TIMEOUT => Err(KavitaError::Unanswered),
             s if s.is_server_error() => Err(KavitaError::Http5xx),
             s => Err(KavitaError::Refused(format!("{s}: {}", for_log(&text)))),
         }

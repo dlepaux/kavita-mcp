@@ -5,6 +5,8 @@
 //! Languages are parsed from YAML, as the identities file does, so this file never names how the
 //! code represents a language.
 
+use std::time::Duration;
+
 use kavita_mcp::config::Language;
 use kavita_mcp::kavita::KavitaError;
 use kavita_mcp::messages as m;
@@ -35,8 +37,19 @@ fn render(l: Language, admin: Option<&str>) -> Vec<String> {
             "EPUB",
             2_202_009,
             "Alice's Kindle",
+            None,
         ),
-        m::confirm(l, odd, "PDF", 1_048_576, odd),
+        m::confirm(l, odd, "PDF", 1_048_576, odd, None),
+        m::confirm(
+            l,
+            odd,
+            "PDF",
+            1_048_576,
+            odd,
+            Some(Duration::from_secs(780)),
+        ),
+        m::already_sent(l, odd, odd, Duration::from_secs(7200)),
+        m::maybe_sent(l),
         m::not_sent(l),
         m::sent(l),
         m::kavita_fault(l, admin, &KavitaError::Unreachable),

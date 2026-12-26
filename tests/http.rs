@@ -9,6 +9,7 @@ use kavita_mcp::handles::Handles;
 use kavita_mcp::http::{build_router, App};
 use kavita_mcp::kavita::Kavita;
 use kavita_mcp::metrics::Metrics;
+use kavita_mcp::sent::Sent;
 use rmcp::model::{
     CallToolRequestParams, ClientCapabilities, ClientConfig, ElicitRequestParams, ElicitResult,
     ElicitationAction, ElicitationCapability, FormElicitationCapability, Implementation,
@@ -42,6 +43,7 @@ fn app(kavita_url: &str) -> Arc<App> {
         kavita: Kavita::new(kavita_url, Duration::from_secs(5)),
         metrics: Metrics::new(),
         handles: Handles::default(),
+        sent: Sent::default(),
         identities: vec![
             person("alice", ALICE_TOKEN, Language::parse("fr").unwrap()),
             person("bob", BOB_TOKEN, Language::parse("en").unwrap()),

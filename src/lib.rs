@@ -5,4 +5,5 @@ pub mod kavita;
 pub mod locale;
 pub mod messages;
 pub mod metrics;
+pub mod sent;
 pub mod tools;
