@@ -5,7 +5,7 @@
 //! `Ok` is text for the model; `Err` is text too, returned as a tool error.
 
 use std::future::Future;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use rmcp::schemars;
 use serde::Deserialize;
@@ -16,8 +16,9 @@ use crate::kavita::{Chapter, Format, Kavita, KavitaError, SeriesHit, KINDLE};
 use crate::messages::{self, clean};
 use crate::metrics::{
     Metrics, KAVITA_FAILURES, LANGUAGE_SKIPPED, REQUEST_FAILURES, SEARCH_SKIPPED, SEND_SKIPPED,
-    SENT,
+    SENT, STATE_FAILURES,
 };
+use crate::sent::{Claim, Parcel, Refused, Sent};
 
 const MAX_TITLE: usize = 120;
 const MAX_NAME: usize = 64;
@@ -177,6 +178,10 @@ pub struct SendArgs {
     /// The ISO 639-1 code of the language the person wrote in, such as "en". Replies use it.
     #[serde(default)]
     pub language: Option<String>,
+    /// Sends another copy of a book sent recently. True only when this tool has already answered that
+    /// the book was sent, and the person, told so, asked for another copy.
+    #[serde(default)]
+    pub again: bool,
 }
 
 fn skipped(metrics: &Metrics, kind: &str, text: String) -> Result<String, String> {
@@ -184,9 +189,46 @@ fn skipped(metrics: &Metrics, kind: &str, text: String) -> Result<String, String
     Ok(text)
 }
 
+/// The send itself. The claim is undone only when Kavita certainly did not send.
+async fn deliver(
+    kavita: &Kavita,
+    metrics: &Metrics,
+    who: &Identity,
+    parcel: Parcel,
+    claim: Claim<'_>,
+) -> Result<(), String> {
+    let written = |r: &std::io::Result<()>| {
+        if let Err(e) = r {
+            metrics.inc(STATE_FAILURES, "sent_file");
+            tracing::error!(error = %e, "the sent file was not written: a restart reads an old one");
+        }
+    };
+    written(&claim.saved);
+    let Err(e) = kavita
+        .send_to(&who.kavita_key, parcel.device, parcel.chapter)
+        .await
+    else {
+        return Ok(());
+    };
+    let text = fault(metrics, who, &e);
+    if e.may_have_sent() {
+        // The claim stays: trying again must not send a second copy.
+        return Err(format!(
+            "{}\n\nFor you, not to repeat: do not call send_to_kindle again for this book now. Tell \
+             them, and wait for them to say it did not arrive.",
+            messages::maybe_sent(who.language)
+        ));
+    }
+    written(&claim.undo());
+    Err(match e {
+        KavitaError::Refused(_) => messages::send_refused(who.language, who.admin.as_deref()),
+        _ => text,
+    })
+}
+
 /// Checks run in this order and every refusal before the final send sends nothing: the configured
-/// Kindle flag, elicitation support, the handle, the Kindle in Kavita, the format, the size, Kavita's
-/// email setting, the confirmation.
+/// Kindle flag, elicitation support, the handle, the Kindle in Kavita, the format, the size, a recent
+/// send of the same book, Kavita's email setting, the confirmation, and a send made while it was asked.
 ///
 /// # Errors
 /// A Kavita fault, or email switched off, counted, as the person's sentence.
@@ -195,6 +237,7 @@ pub async fn send_to_kindle<F, Fut>(
     kavita: &Kavita,
     metrics: &Metrics,
     handles: &Handles,
+    sent: &Sent,
     who: &Identity,
     args: SendArgs,
     limit: u64,
@@ -257,6 +300,30 @@ where
             messages::too_large(l, &book.title, book.bytes, limit),
         );
     }
+    let parcel = Parcel {
+        device: device.id,
+        chapter: book.chapter_id,
+    };
+    let now = SystemTime::now();
+    let already_sent = |refused: Refused| {
+        tracing::info!(profile = %who.profile, chapter = book.chapter_id, "send_to_kindle refused: sent recently");
+        // The model's next step, in English, as search_library's empty result gives it.
+        let from = match refused.wait.as_millis().div_ceil(60_000) {
+            0 => String::new(),
+            minutes => format!(", and not before {minutes} min from now"),
+        };
+        let text = format!(
+            "{}\n\nFor you, not to repeat: this call sent nothing. Tell them so. Only if they then ask \
+             for another copy{from}, call send_to_kindle with again: true.",
+            // A fresh time: the form can have stayed open for minutes.
+            messages::already_sent(l, &book.title, &device_name, refused.at.age(SystemTime::now()))
+        );
+        skipped(metrics, "already_sent", text)
+    };
+    let last = match sent.check(parcel, args.again, now) {
+        Ok(last) => last,
+        Err(refused) => return already_sent(refused),
+    };
     if !kavita
         .email_setup(key)
         .await
@@ -265,28 +332,24 @@ where
         metrics.inc(KAVITA_FAILURES, "email_off");
         return Err(messages::email_off(l, admin));
     }
-    match ask(messages::confirm(
+    let question = messages::confirm(
         l,
         &book.title,
         book.format.label(),
         book.bytes,
         &device_name,
-    ))
-    .await
-    {
+        last.map(|at| at.age(now)),
+    );
+    match ask(question).await {
         Answer::Accepted if !cancelled() => {}
         // Declined, no answer in time, or an accept that arrived after the call was abandoned.
         _ => return skipped(metrics, "declined", messages::not_sent(l)),
     }
-    kavita
-        .send_to(key, device.id, book.chapter_id)
-        .await
-        .map_err(|e| match fault(metrics, who, &e) {
-            _ if matches!(e, KavitaError::Http5xx | KavitaError::Refused(_)) => {
-                messages::send_refused(l, admin)
-            }
-            text => text,
-        })?;
+    let claim = match sent.claim(parcel, last, SystemTime::now()) {
+        Ok(claim) => claim,
+        Err(refused) => return already_sent(refused),
+    };
+    deliver(kavita, metrics, who, parcel, claim).await?;
     // Only after Kavita answered 2xx: a refused or failed send was counted as a fault above.
     metrics.inc(SENT, "kindle");
     tracing::info!(profile = %who.profile, chapter = book.chapter_id, "sent to Kindle");

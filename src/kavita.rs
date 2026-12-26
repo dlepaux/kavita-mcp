@@ -10,7 +10,10 @@ use serde_json::json;
 
 #[derive(Debug)]
 pub enum KavitaError {
+    /// The request never got there.
     Unreachable,
+    /// The request went out and no answer came back: whatever it asked for may have happened.
+    Unanswered,
     Http5xx,
     KeyRejected,
     /// Any other non-2xx, or a body that does not decode. The text is for the log only, never shown.
@@ -18,10 +21,20 @@ pub enum KavitaError {
 }
 
 impl KavitaError {
+    /// Whether a send that ended so may have gone out all the same. A 5xx can come after the mail left:
+    /// from a proxy that lost Kavita midway, or from Kavita failing in what it does after mailing.
+    #[must_use]
+    pub fn may_have_sent(&self) -> bool {
+        match self {
+            Self::Unanswered | Self::Http5xx => true,
+            Self::Unreachable | Self::KeyRejected | Self::Refused(_) => false,
+        }
+    }
+
     #[must_use]
     pub fn kind(&self) -> &'static str {
         match self {
-            Self::Unreachable => "unreachable",
+            Self::Unreachable | Self::Unanswered => "unreachable",
             Self::Http5xx => "http_5xx",
             Self::KeyRejected => "key_rejected",
             Self::Refused(_) => "kavita_refused",
@@ -181,12 +194,24 @@ impl Kavita {
         if let Some(b) = body {
             req = req.json(&b);
         }
-        let resp = req.send().await.map_err(|_| KavitaError::Unreachable)?;
+        let resp = req.send().await.map_err(|e| {
+            if e.is_connect() || e.is_builder() {
+                KavitaError::Unreachable
+            } else {
+                KavitaError::Unanswered
+            }
+        })?;
         let status = resp.status();
-        let text = resp.text().await.map_err(|_| KavitaError::Unreachable)?;
+        let body = resp.text().await;
+        if status.is_success() {
+            return body.map_err(|_| KavitaError::Unanswered);
+        }
+        // Only for the log: the status alone says what happened, even when its body breaks off.
+        let text = body.unwrap_or_default();
         match status {
-            s if s.is_success() => Ok(text),
             StatusCode::UNAUTHORIZED => Err(KavitaError::KeyRejected),
+            // Kavita answers this when its own work was cancelled midway.
+            StatusCode::REQUEST_TIMEOUT => Err(KavitaError::Unanswered),
             s if s.is_server_error() => Err(KavitaError::Http5xx),
             s => Err(KavitaError::Refused(format!("{s}: {}", for_log(&text)))),
         }

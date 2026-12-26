@@ -53,6 +53,9 @@ COPY . .
 RUN cargo build --release --locked --target "$(cat /target-triple)" --bin kavita-mcp && \
     cp "target/$(cat /target-triple)/release/kavita-mcp" /kavita-mcp && \
     "$(cat /target-prefix)-strip" /kavita-mcp
+# The mount point for KAVITA_MCP_SENT_FILE. A new named volume copies its owner on first mount, so the
+# nonroot runtime user can write there.
+RUN mkdir /data
 
 FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
 ARG VERSION=0.0.0
@@ -63,5 +66,6 @@ LABEL org.opencontainers.image.title="kavita-mcp" \
       org.opencontainers.image.source="https://github.com/dlepaux/kavita-mcp" \
       org.opencontainers.image.licenses="MIT"
 COPY --from=builder /kavita-mcp /usr/local/bin/kavita-mcp
+COPY --from=builder --chown=65532:65532 /data /data
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/kavita-mcp"]

@@ -2,6 +2,8 @@
 //! Titles and names passed in are already `clean`ed by the caller. `admin` is the person to turn to
 //! when Kavita needs fixing (`KAVITA_MCP_ADMIN_NAME`); unset, the sentences name the role instead.
 
+use std::time::Duration;
+
 use crate::config::Language;
 use crate::kavita::KavitaError;
 
@@ -81,8 +83,26 @@ pub fn email_off(l: Language, admin: Option<&str>) -> String {
     with_tell(l, "email_off", admin)
 }
 
-pub fn confirm(l: Language, title: &str, format: &str, bytes: u64, device: &str) -> String {
-    l.render(
+/// Whole minutes under an hour, never zero, then whole hours.
+fn span(l: Language, d: Duration) -> String {
+    let minutes = (d.as_secs() / 60).max(1);
+    let (key, n) = match minutes {
+        0..60 => ("minutes", minutes),
+        _ => ("hours", minutes / 60),
+    };
+    l.render(key, &[("n", &n.to_string())])
+}
+
+/// `sent_ago` is set when this would be one more copy: the person must see that before accepting.
+pub fn confirm(
+    l: Language,
+    title: &str,
+    format: &str,
+    bytes: u64,
+    device: &str,
+    sent_ago: Option<Duration>,
+) -> String {
+    let question = l.render(
         "confirm",
         &[
             ("title", title),
@@ -90,7 +110,27 @@ pub fn confirm(l: Language, title: &str, format: &str, bytes: u64, device: &str)
             ("size", &size(l, bytes)),
             ("device", device),
         ],
+    );
+    match sent_ago {
+        None => question,
+        Some(ago) => l.render(
+            "confirm_again",
+            &[("ago", &span(l, ago)), ("question", &question)],
+        ),
+    }
+}
+
+/// "Asked Kavita to send", not "sent": true too of a send that may not have left.
+pub fn already_sent(l: Language, title: &str, device: &str, ago: Duration) -> String {
+    l.render(
+        "already_sent",
+        &[("title", title), ("device", device), ("ago", &span(l, ago))],
     )
+}
+
+/// The send failed in a way that does not say whether the mail left ([`KavitaError::may_have_sent`]).
+pub fn maybe_sent(l: Language) -> String {
+    l.text("maybe_sent").into()
 }
 
 pub fn not_sent(l: Language) -> String {
@@ -104,7 +144,7 @@ pub fn sent(l: Language) -> String {
 /// Never Kavita's own text: a 400's body is in the person's Kavita locale and is logged, not shown.
 pub fn kavita_fault(l: Language, admin: Option<&str>, e: &KavitaError) -> String {
     match e {
-        KavitaError::Unreachable => l.text("kavita_unreachable").into(),
+        KavitaError::Unreachable | KavitaError::Unanswered => l.text("kavita_unreachable").into(),
         KavitaError::KeyRejected => with_tell(l, "kavita_key_rejected", admin),
         KavitaError::Http5xx | KavitaError::Refused(_) => with_tell(l, "kavita_problem", admin),
     }
@@ -143,7 +183,10 @@ mod tests {
             bad_format(l, "T", "CBZ"),
             too_large(l, "T", 43_000_000, 26_214_400),
             email_off(l, admin),
-            confirm(l, "T", "EPUB", 2_200_000, "K"),
+            confirm(l, "T", "EPUB", 2_200_000, "K", None),
+            confirm(l, "T", "EPUB", 2_200_000, "K", Some(Duration::ZERO)),
+            already_sent(l, "T", "K", Duration::ZERO),
+            maybe_sent(l),
             not_sent(l),
             sent(l),
             kavita_fault(l, admin, &KavitaError::Unreachable),
@@ -170,6 +213,19 @@ mod tests {
         assert_eq!(size(fr(), 2_202_009), "2,1 Mo");
         assert_eq!(size(en(), 2_202_009), "2.1 MB");
         assert_eq!(size(en(), 26_214_400), "25 MB");
+    }
+
+    #[test]
+    fn a_span_is_in_minutes_then_hours_and_never_zero() {
+        for (secs, said) in [
+            (0, "1 min"),
+            (13 * 60 + 59, "13 min"),
+            (3599, "59 min"),
+            (3600, "1 h"),
+            (86_399, "23 h"),
+        ] {
+            assert_eq!(span(en(), Duration::from_secs(secs)), said, "{secs} s");
+        }
     }
 
     #[test]
@@ -200,11 +256,11 @@ mod tests {
             "Sent. It will be on your Kindle in a few minutes."
         );
         assert_eq!(
-            confirm(en(), "The Midnight Library", "EPUB", 2_202_009, "Alice's Kindle"),
+            confirm(en(), "The Midnight Library", "EPUB", 2_202_009, "Alice's Kindle", None),
             "Send \"The Midnight Library\" (EPUB, 2.1 MB) to your Kindle \"Alice's Kindle\"? ✅ to confirm, ❌ to cancel."
         );
         assert_eq!(
-            confirm(fr(), "Le Bleu des abysses", "EPUB", 2_202_009, "Kindle d'Alice"),
+            confirm(fr(), "Le Bleu des abysses", "EPUB", 2_202_009, "Kindle d'Alice", None),
             "Envoyer « Le Bleu des abysses » (EPUB, 2,1 Mo) sur ta Kindle « Kindle d'Alice » ? ✅ pour confirmer, ❌ pour annuler."
         );
     }

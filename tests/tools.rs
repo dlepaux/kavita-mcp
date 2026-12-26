@@ -1,12 +1,13 @@
 //! The two tools as plain functions against a wiremock Kavita. No test reaches a
 //! real Kavita: nothing here can send a book.
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use kavita_mcp::config::{Identity, Language};
 use kavita_mcp::handles::Handles;
 use kavita_mcp::kavita::Kavita;
 use kavita_mcp::metrics::Metrics;
+use kavita_mcp::sent::{Parcel, Sent, Windows};
 use kavita_mcp::tools::{search_library, send_to_kindle, Answer, SendArgs};
 use serde_json::json;
 use wiremock::matchers::{method, path, query_param};
@@ -399,11 +400,13 @@ async fn send_in(
         handle,
         kindle: kindle.map(str::to_string),
         language: language.map(str::to_string),
+        again: false,
     };
     let out = send_to_kindle(
         &k,
         m,
         h,
+        &Sent::default(),
         me,
         args,
         LIMIT,
@@ -557,9 +560,10 @@ async fn search_words_what_the_person_reads_in_the_language_they_wrote_in() {
 }
 
 #[test]
-fn language_is_optional_in_the_arguments() {
+fn language_and_again_are_optional_in_the_arguments() {
     let args: SendArgs = serde_json::from_value(json!({"handle": "abc123"})).unwrap();
     assert_eq!(args.language, None);
+    assert!(!args.again, "a repeat must be marked, never assumed");
     let args: SendArgs =
         serde_json::from_value(json!({"handle": "abc123", "language": "en"})).unwrap();
     assert_eq!(args.language.as_deref(), Some("en"));
@@ -599,11 +603,13 @@ async fn an_accept_after_the_call_was_cancelled_sends_nothing() {
         &k,
         &m,
         &h,
+        &Sent::default(),
         &me,
         SendArgs {
             handle: x,
             kindle: None,
             language: None,
+            again: false,
         },
         LIMIT,
         true,
@@ -787,11 +793,13 @@ async fn a_file_at_exactly_the_limit_is_refused() {
         &k,
         &m,
         &h,
+        &Sent::default(),
         &me,
         SendArgs {
             handle: x,
             kindle: None,
             language: None,
+            again: false,
         },
         2_202_009,
         true,
@@ -864,22 +872,18 @@ async fn kavitas_send_errors_map_to_kinds_and_never_echo_the_body() {
             !err.contains("send-to-permission") && !err.contains("@"),
             "{err}"
         );
-        if status != 401 {
-            assert_eq!(
-                err, "Kavita refused to send it. Tell Carol.",
-                "status {status}"
-            );
-        }
+        let said = match status {
+            400 => "Kavita refused to send it. Tell Carol.",
+            401 => "Kavita didn't accept my access. Tell Carol.",
+            _ => "Something went wrong while sending, so I can't tell whether the book left.",
+        };
+        assert!(err.starts_with(said), "status {status}: {err}");
         assert_eq!(
             counter(&m, "kavita_mcp_kavita_failures_total", kind),
             "1",
             "status {status}"
         );
-        assert_eq!(
-            sent(&m),
-            "0",
-            "status {status}: Kavita refused, nothing was sent"
-        );
+        assert_eq!(sent(&m), "0", "status {status}: Kavita did not accept it");
     }
 }
 
@@ -920,4 +924,197 @@ async fn without_elicitation_nothing_is_resolved_or_sent() {
         .filter(|r| r.url.path() == "/api/Device")
         .count();
     assert_eq!(devices, 0, "step 1 must stop before any Kavita call");
+}
+
+// ---- a repeat of a recent send ----
+
+/// Alice's only sendable book, on her only Kindle.
+const PARCEL: Parcel = Parcel {
+    device: 3,
+    chapter: 10,
+};
+
+/// Alice, a Kavita, and what was sent before: every call below is one more request for `PARCEL`.
+struct Repeat {
+    s: MockServer,
+    k: Kavita,
+    m: Metrics,
+    h: Handles,
+    sent: Sent,
+    handle: String,
+}
+
+impl Repeat {
+    async fn new(status: u16) -> Self {
+        let s = sendable(one_kindle(), true, status).await;
+        let k = Kavita::new(&s.uri(), Duration::from_secs(5));
+        let (m, h) = (Metrics::new(), Handles::default());
+        let handle = handle_for(&k, &m, &h, &alice(), "abysses").await;
+        Self {
+            s,
+            k,
+            m,
+            h,
+            sent: Sent::default(),
+            handle,
+        }
+    }
+
+    /// The same, with `PARCEL` sent `ago`.
+    async fn sent_before(ago: Duration) -> Self {
+        let r = Self::new(200).await;
+        let then = SystemTime::now() - ago;
+        assert!(r.sent.claim(PARCEL, None, then).is_ok());
+        r
+    }
+
+    /// Asks for the book, accepting once `answer` is ready.
+    async fn call(&self, again: bool, answer: impl std::future::Future<Output = ()>) -> Run {
+        let asked = std::sync::Mutex::new(Vec::new());
+        let args = SendArgs {
+            handle: self.handle.clone(),
+            kindle: None,
+            language: Some("en".into()),
+            again,
+        };
+        let out = send_to_kindle(
+            &self.k,
+            &self.m,
+            &self.h,
+            &self.sent,
+            &alice(),
+            args,
+            LIMIT,
+            true,
+            |q: String| {
+                asked.lock().unwrap().push(q);
+                async {
+                    answer.await;
+                    Answer::Accepted
+                }
+            },
+            || false,
+        )
+        .await;
+        Run {
+            out,
+            asked: asked.into_inner().unwrap(),
+        }
+    }
+
+    async fn ask_for_it(&self, again: bool) -> Run {
+        self.call(again, async {}).await
+    }
+
+    fn refused(&self) -> String {
+        counter(&self.m, "kavita_mcp_send_skipped_total", "already_sent")
+    }
+}
+
+const MINUTE: Duration = Duration::from_secs(60);
+
+#[tokio::test]
+async fn a_book_just_sent_is_not_sent_again_even_when_asked_for() {
+    let r = Repeat::new(200).await;
+    r.ask_for_it(false).await.out.unwrap();
+    for again in [false, true] {
+        let repeat = r.ask_for_it(again).await;
+        let said = repeat.out.unwrap();
+        assert!(
+            said.starts_with(
+                "I already asked Kavita to send \"Le Bleu des abysses\" to your Kindle \"Kindle d'Alice\" 1 min ago, so I did not send it again.\n"
+            ),
+            "{said}"
+        );
+        assert!(said.contains("not before 5 min from now"), "{said}");
+        assert!(repeat.asked.is_empty(), "asked about a book it won't send");
+    }
+    assert_eq!(sends(&r.s).await.len(), 1);
+    assert_eq!((sent(&r.m), r.refused()), ("1".into(), "2".into()));
+}
+
+// The reported bug: "try again", some minutes later, made the model send every book a second time.
+#[tokio::test]
+async fn thirteen_minutes_later_a_repeat_is_refused_unless_it_is_marked() {
+    let r = Repeat::sent_before(13 * MINUTE).await;
+    let said = r.ask_for_it(false).await.out.unwrap();
+    assert!(said.contains("13 min ago"), "{said}");
+    assert!(
+        said.contains("for another copy, call send_to_kindle with again: true"),
+        "{said}"
+    );
+    assert!(sends(&r.s).await.is_empty());
+
+    let marked = r.ask_for_it(true).await;
+    assert_eq!(
+        marked.asked,
+        vec!["I already asked Kavita to send this book 13 min ago. This would be another copy. Send \"Le Bleu des abysses\" (EPUB, 2.1 MB) to your Kindle \"Kindle d'Alice\"? ✅ to confirm, ❌ to cancel."]
+    );
+    assert_eq!(
+        marked.out.unwrap(),
+        "Sent. It will be on your Kindle in a few minutes."
+    );
+    assert_eq!(sends(&r.s).await.len(), 1);
+}
+
+/// A client that gives up on a call and makes it again leaves two forms open; both get accepted.
+#[tokio::test]
+async fn two_calls_confirmed_together_send_one_copy() {
+    let r = Repeat::new(200).await;
+    let both_asked = tokio::sync::Barrier::new(2);
+    let wait = || async {
+        both_asked.wait().await;
+    };
+    let (a, b) = tokio::join!(r.call(false, wait()), r.call(false, wait()));
+    assert_eq!((a.asked.len(), b.asked.len()), (1, 1));
+    let mut said = [a.out.unwrap(), b.out.unwrap()];
+    said.sort();
+    assert!(
+        said[0].starts_with("I already asked Kavita to send") && said[0].contains("1 min ago"),
+        "{said:?}"
+    );
+    assert_eq!(said[1], "Sent. It will be on your Kindle in a few minutes.");
+    assert_eq!(sends(&r.s).await.len(), 1);
+    assert_eq!((sent(&r.m), r.refused()), ("1".into(), "1".into()));
+}
+
+#[tokio::test]
+async fn a_send_kavita_refused_can_be_tried_again_at_once() {
+    let r = Repeat::new(400).await;
+    for _ in 0..2 {
+        let said = r.ask_for_it(false).await.out.unwrap_err();
+        assert_eq!(said, "Kavita refused to send it. Tell Carol.");
+    }
+    assert_eq!(sends(&r.s).await.len(), 2);
+}
+
+/// A timeout reaches the same code as the 408 (see `no_answer_in_time_is_told_from_no_connection`).
+#[tokio::test]
+async fn a_send_that_may_have_gone_out_counts_as_sent() {
+    for status in [408, 500, 502, 504] {
+        let r = Repeat::new(status).await;
+        let said = r.ask_for_it(false).await.out.unwrap_err();
+        assert!(
+            said.starts_with("Something went wrong while sending, so I can't tell whether the book left. Check your Kindle in a few minutes.\n"),
+            "{status}: {said}"
+        );
+        assert!(r.ask_for_it(false).await.asked.is_empty(), "{status}");
+        assert_eq!(sends(&r.s).await.len(), 1, "{status}");
+        assert_eq!((sent(&r.m), r.refused()), ("0".into(), "1".into()));
+    }
+}
+
+#[tokio::test]
+async fn a_sent_file_that_stops_being_writable_is_counted_and_the_book_still_goes() {
+    let dir = std::env::temp_dir().join(format!("kavita-mcp-gone-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut r = Repeat::new(200).await;
+    r.sent = Sent::open(dir.join("sent.json"), Windows::default(), &r.m).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    r.ask_for_it(false).await.out.unwrap();
+    assert_eq!(
+        counter(&r.m, "kavita_mcp_state_failures_total", "sent_file"),
+        "1"
+    );
+    assert!(r.ask_for_it(false).await.asked.is_empty(), "memory holds");
 }

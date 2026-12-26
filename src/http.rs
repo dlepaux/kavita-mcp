@@ -27,6 +27,7 @@ use crate::config::Identity;
 use crate::handles::Handles;
 use crate::kavita::Kavita;
 use crate::metrics::{Metrics, AUTH_FAILURES};
+use crate::sent::Sent;
 use crate::tools::{self, Answer, SendArgs};
 
 /// A backstop above a typical chat client's own 300 s elicitation timeout, which is the one users meet.
@@ -37,6 +38,7 @@ pub struct App {
     pub kavita: Kavita,
     pub metrics: Metrics,
     pub handles: Handles,
+    pub sent: Sent,
     pub identities: Vec<Identity>,
     pub send_size_limit: u64,
 }
@@ -169,7 +171,8 @@ impl KavitaMcp {
                           book they want, call it. Use a handle \
                           from search_library; search again rather than guess one. A book marked \
                           kindle: no cannot be sent. Give kindle only when the person has several and \
-                          has said which."
+                          has said which. A book sent recently is not sent \
+                          again: the answer says so, and what to do."
     )]
     async fn send_to_kindle(
         &self,
@@ -209,6 +212,7 @@ impl KavitaMcp {
                 &a.kavita,
                 &a.metrics,
                 &a.handles,
+                &a.sent,
                 &who,
                 args,
                 a.send_size_limit,

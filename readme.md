@@ -14,7 +14,22 @@ file for it: English and French today, and [another is one JSON file](#add-a-lan
 | Tool | What it does |
 |------|--------------|
 | `search_library` | Up to 10 books matching a title or series in the caller's libraries, each with a short handle, its library, format and size, and, for a person with a Kindle, whether it can go to it. Read-only. |
-| `send_to_kindle` | Sends one book, named by a handle from the caller's own search, to the caller's Kindle registered in Kavita. It first asks the person to confirm (MCP form elicitation); a client that cannot ask sends nothing. |
+| `send_to_kindle` | Sends one book, named by a handle from the caller's own search, to the caller's Kindle registered in Kavita. It first asks the person to confirm (MCP form elicitation); a client that cannot ask sends nothing. A book sent recently is [not sent twice](#a-book-is-sent-once). |
+
+### A book is sent once
+
+A book can take minutes to reach a Kindle, and "try again" makes a model send it all again. So
+kavita-mcp remembers each send, per book and per Kindle:
+
+| Since the last send | A repeat |
+|---------------------|----------|
+| under 5 minutes | is refused |
+| 5 minutes to 24 hours | is sent only with `again: true`, and the confirmation says it is another copy |
+| over 24 hours | is an ordinary send |
+
+A refusal says which book was held back, and when it was sent. A send Kavita refused (a 4xx) is
+forgotten, so it can be tried again at once. One that ended in a timeout or a 5xx counts as sent, since
+the mail may have left. Set `KAVITA_MCP_SENT_FILE` on a volume, or a restart forgets every send.
 
 Both tools take an optional `language`: the code of the language the person wrote in. What the person
 reads is worded in it when `locales/` has that language, and in their own language otherwise. A
@@ -44,11 +59,15 @@ All on `KAVITA_MCP_ADDR`.
 | `KAVITA_MCP_KEY_<PROFILE>` | required, one per identity | That person's own Kavita API key, sent only as the `x-api-key` header. `<PROFILE>` is the profile upper-cased. Use a full API key, not an OPDS or an image-only key. |
 | `KAVITA_MCP_ADMIN_NAME` | unset | The name people are told to contact when Kavita needs fixing ("Tell Bob."). Unset, the sentences say "your Kavita admin". At most 64 characters. |
 | `KAVITA_SEND_SIZE_LIMIT_BYTES` | `26214400` | A book at or over this size is refused. Match Kavita's own email size limit. |
+| `KAVITA_MCP_SENT_FILE` | unset | Where recent sends are remembered, such as `/data/sent.json`. Unset, they are in memory only. The image's `/data` is writable by its user. |
+| `KAVITA_MCP_RESEND_COOLDOWN_SECONDS` | `300` | How long a repeat is refused, even with `again: true`. Keep it above 190, the time Kavita gets to answer, or a repeat can go out while the first send is still running. |
+| `KAVITA_MCP_RESEND_WINDOW_SECONDS` | `86400` | How long a repeat needs `again: true`. Not under the cooldown. |
 | `KAVITA_MCP_ADDR` | `0.0.0.0:8080` | Listen address |
 | `RUST_LOG` | `info` | Log filter ([`tracing-subscriber` syntax](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html)) |
 
 The server refuses to start when a required variable is empty, the identities file is invalid, an
-identity has no key, or a `KAVITA_MCP_KEY_*` variable has no identity.
+identity has no key, a `KAVITA_MCP_KEY_*` variable has no identity, or the sent file cannot be read
+or written. A damaged sent file is only logged and counted.
 
 The identities file, one entry per person (see [`examples/identities.yml`](examples/identities.yml)):
 
@@ -79,6 +98,7 @@ Images for `linux/amd64` and `linux/arm64` are published to `ghcr.io/dlepaux/kav
 docker run -d --name kavita-mcp -p 8080:8080 \
   --env-file examples/kavita-mcp.env \
   -v "$PWD/examples/identities.yml:/config/identities.yml:ro" \
+  -v kavita-mcp-data:/data \
   ghcr.io/dlepaux/kavita-mcp:latest
 ```
 
@@ -138,9 +158,10 @@ read the first increase.
 | `kavita_mcp_request_failures_total` | `elicitation_unsupported` |
 | `kavita_mcp_auth_failures_total` | `mcp_token` |
 | `kavita_mcp_search_skipped_total` | `library_not_granted` (Kavita and the configuration disagree: worth an alert) |
-| `kavita_mcp_send_skipped_total` | `unknown_handle`, `no_kindle`, `format`, `too_large`, `declined` (user outcomes) |
+| `kavita_mcp_send_skipped_total` | `unknown_handle`, `no_kindle`, `format`, `too_large`, `already_sent`, `declined` (user outcomes) |
 | `kavita_mcp_language_skipped_total` | `unsupported_language` (the model named a language with no file in `locales/`, so the person read their own) |
 | `kavita_mcp_sent_total` | `kindle` (a send Kavita accepted; no label names the person) |
+| `kavita_mcp_state_failures_total` | `sent_file` (`KAVITA_MCP_SENT_FILE` was damaged at start-up, or a send was not written to it) |
 
 ## Development
 

@@ -1,4 +1,4 @@
-//! The seven counters. Each (counter, kind) series exists from start-up at 0, so the first
+//! The eight counters. Each (counter, kind) series exists from start-up at 0, so the first
 //! failure is an `increase()` the alert rules can see.
 
 use prometheus::{Encoder, IntCounterVec, Opts, Registry, TextEncoder};
@@ -10,13 +10,14 @@ pub const SEARCH_SKIPPED: &str = "kavita_mcp_search_skipped_total";
 pub const SEND_SKIPPED: &str = "kavita_mcp_send_skipped_total";
 pub const LANGUAGE_SKIPPED: &str = "kavita_mcp_language_skipped_total";
 pub const SENT: &str = "kavita_mcp_sent_total";
+pub const STATE_FAILURES: &str = "kavita_mcp_state_failures_total";
 
 /// send_skipped is user outcomes, not worth an alert; search_skipped is worth one, because a drop means
 /// Kavita and the configured grant disagree. language_skipped is a person answered in their profile's
 /// language instead of the one the model named: rare, and each one is a language this build could add.
 /// sent is the only success counter: without it a send Kavita accepted is invisible next to the skips
 /// and faults. Its kind is the destination, never the person: identity stays out of every label.
-const COUNTERS: [(&str, &str, &[&str]); 7] = [
+const COUNTERS: [(&str, &str, &[&str]); 8] = [
     (
         KAVITA_FAILURES,
         "Kavita calls that failed",
@@ -47,6 +48,7 @@ const COUNTERS: [(&str, &str, &[&str]); 7] = [
             "no_kindle",
             "format",
             "too_large",
+            "already_sent",
             "declined",
         ],
     ),
@@ -59,6 +61,11 @@ const COUNTERS: [(&str, &str, &[&str]); 7] = [
         SENT,
         "send_to_kindle calls Kavita accepted, by destination",
         &["kindle"],
+    ),
+    (
+        STATE_FAILURES,
+        "Reads and writes of the server's own state that failed, so past sends are or would be forgotten",
+        &["sent_file"],
     ),
 ];
 
@@ -131,7 +138,7 @@ mod tests {
                 assert!(text.contains(&line), "missing {line}");
             }
         }
-        assert_eq!(COUNTERS.iter().map(|c| c.2.len()).sum::<usize>(), 15);
+        assert_eq!(COUNTERS.iter().map(|c| c.2.len()).sum::<usize>(), 17);
     }
 
     #[test]
