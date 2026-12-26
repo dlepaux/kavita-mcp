@@ -1,3 +1,9 @@
+## [1.4.0](https://github.com/dlepaux/kavita-mcp/compare/v1.3.3...v1.4.0) (2026-12-26)
+
+### Features
+
+* send a book to a Kindle once, and a repeat only on request ([#24](https://github.com/dlepaux/kavita-mcp/issues/24)) ([6c978c7](https://github.com/dlepaux/kavita-mcp/commit/6c978c73b6ee379b34c6a284091fdb47f4d5b241))
+
 ## [1.3.3](https://github.com/dlepaux/kavita-mcp/compare/v1.3.2...v1.3.3) (2026-11-20)
 
 ## [1.3.2](https://github.com/dlepaux/kavita-mcp/compare/v1.3.1...v1.3.2) (2026-11-19)
