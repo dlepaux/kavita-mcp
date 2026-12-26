@@ -21,6 +21,16 @@ pub enum KavitaError {
 }
 
 impl KavitaError {
+    /// Whether a send that ended so may have gone out all the same. A 5xx can come after the mail left:
+    /// from a proxy that lost Kavita midway, or from Kavita failing in what it does after mailing.
+    #[must_use]
+    pub fn may_have_sent(&self) -> bool {
+        match self {
+            Self::Unanswered | Self::Http5xx => true,
+            Self::Unreachable | Self::KeyRejected | Self::Refused(_) => false,
+        }
+    }
+
     #[must_use]
     pub fn kind(&self) -> &'static str {
         match self {
@@ -192,12 +202,16 @@ impl Kavita {
             }
         })?;
         let status = resp.status();
-        let text = resp.text().await.map_err(|_| KavitaError::Unanswered)?;
+        let body = resp.text().await;
+        if status.is_success() {
+            return body.map_err(|_| KavitaError::Unanswered);
+        }
+        // Only for the log: the status alone says what happened, even when its body breaks off.
+        let text = body.unwrap_or_default();
         match status {
-            s if s.is_success() => Ok(text),
             StatusCode::UNAUTHORIZED => Err(KavitaError::KeyRejected),
-            // A proxy in front of Kavita gave up waiting; Kavita itself may still be working.
-            StatusCode::GATEWAY_TIMEOUT => Err(KavitaError::Unanswered),
+            // Kavita answers this when its own work was cancelled midway.
+            StatusCode::REQUEST_TIMEOUT => Err(KavitaError::Unanswered),
             s if s.is_server_error() => Err(KavitaError::Http5xx),
             s => Err(KavitaError::Refused(format!("{s}: {}", for_log(&text)))),
         }

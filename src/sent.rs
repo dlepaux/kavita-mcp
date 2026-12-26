@@ -1,16 +1,19 @@
 //! What was sent to which Kindle, so a repeat is not sent by accident: the model reads "try again" as
 //! "send it all again" when a book is only slow to arrive. See [`Windows`] for the rule.
 //!
-//! A send is recorded before Kavita is called and forgotten only when Kavita answers that it failed.
-//! So two calls racing for one book send it once, and a send whose answer never came counts as sent:
+//! A send is recorded before Kavita is called and forgotten only when it certainly did not go out.
+//! So two calls racing for one book send it once, and a send that may have gone out counts as sent:
 //! the person can still ask for another copy, but cannot take back a duplicate.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+use crate::metrics::{Metrics, STATE_FAILURES};
 
 /// How long after a send a repeat is held back. Past `explicit` it is an ordinary send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,7 +34,7 @@ impl Default for Windows {
 }
 
 /// Milliseconds since the epoch: a wall clock, because the record outlives the process.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct At(u64);
 
 impl At {
@@ -78,7 +81,7 @@ pub struct Sent {
     by_parcel: Mutex<HashMap<Parcel, At>>,
 }
 
-/// Written whole beside the file and renamed over it, so a crash never leaves half a record.
+/// Written whole beside the file, synced, then renamed over it: a crash never leaves half a record.
 fn write(file: &Path, map: &HashMap<Parcel, At>) -> std::io::Result<()> {
     let records: Vec<Record> = map
         .iter()
@@ -86,7 +89,9 @@ fn write(file: &Path, map: &HashMap<Parcel, At>) -> std::io::Result<()> {
         .collect();
     let mut tmp = file.as_os_str().to_owned();
     tmp.push(".tmp");
-    std::fs::write(&tmp, serde_json::to_vec(&records)?)?;
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(&serde_json::to_vec(&records)?)?;
+    f.sync_all()?;
     std::fs::rename(&tmp, file)
 }
 
@@ -100,13 +105,19 @@ impl Sent {
         }
     }
 
-    /// Reads the file, or starts it when there is none, and proves it can be written.
+    /// Reads the file, or starts it when there is none, and proves it can be written. A damaged file
+    /// is logged, counted and started afresh: a repeat may slip through once, which is no reason to
+    /// take the whole server down.
     ///
     /// # Errors
-    /// The file cannot be read, decoded or written.
-    pub fn open(file: PathBuf, windows: Windows) -> std::io::Result<Self> {
+    /// The file cannot be read or written: a configuration fault.
+    pub fn open(file: PathBuf, windows: Windows, metrics: &Metrics) -> std::io::Result<Self> {
         let records: Vec<Record> = match std::fs::read(&file) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+                metrics.inc(STATE_FAILURES, "sent_file");
+                tracing::error!(error = %e, "the sent file is damaged: starting without past sends");
+                Vec::new()
+            }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e),
         };
@@ -138,7 +149,11 @@ impl Sent {
         now: SystemTime,
     ) -> Result<Option<At>, Refused> {
         let mut map = self.by_parcel.lock().expect("sent lock");
-        map.retain(|_, at| at.age(now) < self.windows.explicit);
+        map.retain(|_, at| {
+            // The clock was set back: a send dated in the future would hold its book until then.
+            *at = (*at).min(At::new(now));
+            at.age(now) < self.windows.explicit
+        });
         let Some(at) = map.get(&parcel).copied() else {
             return Ok(None);
         };
@@ -330,22 +345,38 @@ mod tests {
     #[test]
     fn a_restart_remembers_a_send_and_forgets_an_undone_one() {
         let file = temp("restart");
-        let s = Sent::open(file.clone(), Windows::default()).unwrap();
+        let s = Sent::open(file.clone(), Windows::default(), &Metrics::new()).unwrap();
         s.claim(BOOK, None, at(0)).ok().unwrap().saved.unwrap();
         let failed = s.claim(OTHER_BOOK, None, at(0)).ok().unwrap();
         failed.undo().unwrap();
         drop(s);
-        let s = Sent::open(file, Windows::default()).unwrap();
+        let s = Sent::open(file, Windows::default(), &Metrics::new()).unwrap();
         assert_eq!(s.check(BOOK, false, at(1)).unwrap_err().at, At::new(at(0)));
         assert_eq!(s.check(OTHER_BOOK, false, at(1)), Ok(None));
     }
 
     #[test]
-    fn a_file_that_cannot_be_used_is_an_error() {
-        let garbled = temp("garbled");
-        std::fs::write(&garbled, "not json").unwrap();
-        assert!(Sent::open(garbled, Windows::default()).is_err());
+    fn a_damaged_file_is_counted_and_started_afresh() {
+        let (file, m) = (temp("damaged"), Metrics::new());
+        std::fs::write(&file, "").unwrap();
+        let s = Sent::open(file, Windows::default(), &m).unwrap();
+        assert_eq!(s.check(BOOK, false, at(0)), Ok(None));
+        assert!(m
+            .render()
+            .contains("kavita_mcp_state_failures_total{kind=\"sent_file\"} 1"));
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_written_is_an_error() {
         let no_dir = temp("no-dir").join("sent.json");
-        assert!(Sent::open(no_dir, Windows::default()).is_err());
+        assert!(Sent::open(no_dir, Windows::default(), &Metrics::new()).is_err());
+    }
+
+    #[test]
+    fn a_clock_set_back_does_not_hold_a_book_past_the_cooldown() {
+        let s = Sent::default();
+        s.claim(BOOK, None, at(24 * HOUR)).ok().unwrap();
+        assert!(s.check(BOOK, true, at(0)).is_err());
+        assert!(s.check(BOOK, true, at(5 * MINUTE)).is_ok());
     }
 }

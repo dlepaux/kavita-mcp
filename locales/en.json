@@ -15,7 +15,7 @@
   "confirm": "Send \"{title}\" ({format}, {size}) to your Kindle \"{device}\"? ✅ to confirm, ❌ to cancel.",
   "confirm_again": "I already asked Kavita to send this book {ago} ago. This would be another copy. {question}",
   "already_sent": "I already asked Kavita to send \"{title}\" to your Kindle \"{device}\" {ago} ago, so I did not send it again.",
-  "maybe_sent": "Kavita took the book but never answered, so I can't tell whether it was sent. Check your Kindle in a few minutes.",
+  "maybe_sent": "Something went wrong while sending, so I can't tell whether the book left. Check your Kindle in a few minutes.",
   "minutes": "{n} min",
   "hours": "{n} h",
   "not_sent": "Not sent.",

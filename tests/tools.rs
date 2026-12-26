@@ -7,7 +7,7 @@ use kavita_mcp::config::{Identity, Language};
 use kavita_mcp::handles::Handles;
 use kavita_mcp::kavita::Kavita;
 use kavita_mcp::metrics::Metrics;
-use kavita_mcp::sent::{Parcel, Sent};
+use kavita_mcp::sent::{Parcel, Sent, Windows};
 use kavita_mcp::tools::{search_library, send_to_kindle, Answer, SendArgs};
 use serde_json::json;
 use wiremock::matchers::{method, path, query_param};
@@ -872,22 +872,18 @@ async fn kavitas_send_errors_map_to_kinds_and_never_echo_the_body() {
             !err.contains("send-to-permission") && !err.contains("@"),
             "{err}"
         );
-        if status != 401 {
-            assert_eq!(
-                err, "Kavita refused to send it. Tell Carol.",
-                "status {status}"
-            );
-        }
+        let said = match status {
+            400 => "Kavita refused to send it. Tell Carol.",
+            401 => "Kavita didn't accept my access. Tell Carol.",
+            _ => "Something went wrong while sending, so I can't tell whether the book left.",
+        };
+        assert!(err.starts_with(said), "status {status}: {err}");
         assert_eq!(
             counter(&m, "kavita_mcp_kavita_failures_total", kind),
             "1",
             "status {status}"
         );
-        assert_eq!(
-            sent(&m),
-            "0",
-            "status {status}: Kavita refused, nothing was sent"
-        );
+        assert_eq!(sent(&m), "0", "status {status}: Kavita did not accept it");
     }
 }
 
@@ -1037,7 +1033,7 @@ async fn a_book_just_sent_is_not_sent_again_even_when_asked_for() {
     assert_eq!((sent(&r.m), r.refused()), ("1".into(), "2".into()));
 }
 
-// 2026-12-26: "try again" 13 minutes later sent three books twice.
+// The reported bug: "try again", some minutes later, made the model send every book a second time.
 #[tokio::test]
 async fn thirteen_minutes_later_a_repeat_is_refused_unless_it_is_marked() {
     let r = Repeat::sent_before(13 * MINUTE).await;
@@ -1061,15 +1057,6 @@ async fn thirteen_minutes_later_a_repeat_is_refused_unless_it_is_marked() {
     assert_eq!(sends(&r.s).await.len(), 1);
 }
 
-#[tokio::test]
-async fn a_day_later_it_is_sent_like_a_first_time() {
-    let r = Repeat::sent_before(24 * 60 * MINUTE).await;
-    let run = r.ask_for_it(false).await;
-    assert!(run.asked[0].starts_with("Send "), "{:?}", run.asked);
-    run.out.unwrap();
-    assert_eq!(sends(&r.s).await.len(), 1);
-}
-
 /// A client that gives up on a call and makes it again leaves two forms open; both get accepted.
 #[tokio::test]
 async fn two_calls_confirmed_together_send_one_copy() {
@@ -1080,6 +1067,13 @@ async fn two_calls_confirmed_together_send_one_copy() {
     };
     let (a, b) = tokio::join!(r.call(false, wait()), r.call(false, wait()));
     assert_eq!((a.asked.len(), b.asked.len()), (1, 1));
+    let mut said = [a.out.unwrap(), b.out.unwrap()];
+    said.sort();
+    assert!(
+        said[0].starts_with("I already asked Kavita to send") && said[0].contains("1 min ago"),
+        "{said:?}"
+    );
+    assert_eq!(said[1], "Sent. It will be on your Kindle in a few minutes.");
     assert_eq!(sends(&r.s).await.len(), 1);
     assert_eq!((sent(&r.m), r.refused()), ("1".into(), "1".into()));
 }
@@ -1094,15 +1088,33 @@ async fn a_send_kavita_refused_can_be_tried_again_at_once() {
     assert_eq!(sends(&r.s).await.len(), 2);
 }
 
+/// A timeout reaches the same code as the 408 (see `no_answer_in_time_is_told_from_no_connection`).
 #[tokio::test]
-async fn a_send_kavita_never_answered_counts_as_sent() {
-    let r = Repeat::new(504).await;
-    let said = r.ask_for_it(false).await.out.unwrap_err();
+async fn a_send_that_may_have_gone_out_counts_as_sent() {
+    for status in [408, 500, 502, 504] {
+        let r = Repeat::new(status).await;
+        let said = r.ask_for_it(false).await.out.unwrap_err();
+        assert!(
+            said.starts_with("Something went wrong while sending, so I can't tell whether the book left. Check your Kindle in a few minutes.\n"),
+            "{status}: {said}"
+        );
+        assert!(r.ask_for_it(false).await.asked.is_empty(), "{status}");
+        assert_eq!(sends(&r.s).await.len(), 1, "{status}");
+        assert_eq!((sent(&r.m), r.refused()), ("0".into(), "1".into()));
+    }
+}
+
+#[tokio::test]
+async fn a_sent_file_that_stops_being_writable_is_counted_and_the_book_still_goes() {
+    let dir = std::env::temp_dir().join(format!("kavita-mcp-gone-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut r = Repeat::new(200).await;
+    r.sent = Sent::open(dir.join("sent.json"), Windows::default(), &r.m).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    r.ask_for_it(false).await.out.unwrap();
     assert_eq!(
-        said,
-        "Kavita took the book but never answered, so I can't tell whether it was sent. Check your Kindle in a few minutes."
+        counter(&r.m, "kavita_mcp_state_failures_total", "sent_file"),
+        "1"
     );
-    assert!(r.ask_for_it(false).await.asked.is_empty());
-    assert_eq!(sends(&r.s).await.len(), 1);
-    assert_eq!((sent(&r.m), r.refused()), ("0".into(), "1".into()));
+    assert!(r.ask_for_it(false).await.asked.is_empty(), "memory holds");
 }

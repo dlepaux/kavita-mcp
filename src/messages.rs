@@ -120,7 +120,7 @@ pub fn confirm(
     }
 }
 
-/// "Asked Kavita to send", not "sent": true of a send Kavita never answered too.
+/// "Asked Kavita to send", not "sent": true too of a send that may not have left.
 pub fn already_sent(l: Language, title: &str, device: &str, ago: Duration) -> String {
     l.render(
         "already_sent",
@@ -128,7 +128,7 @@ pub fn already_sent(l: Language, title: &str, device: &str, ago: Duration) -> St
     )
 }
 
-/// Kavita took the request and never answered: the one failure after which trying again could send twice.
+/// The send failed in a way that does not say whether the mail left ([`KavitaError::may_have_sent`]).
 pub fn maybe_sent(l: Language) -> String {
     l.text("maybe_sent").into()
 }

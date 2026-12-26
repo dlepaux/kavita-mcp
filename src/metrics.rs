@@ -64,7 +64,7 @@ const COUNTERS: [(&str, &str, &[&str]); 8] = [
     ),
     (
         STATE_FAILURES,
-        "Writes of the server's own state that failed, so a restart would forget it",
+        "Reads and writes of the server's own state that failed, so past sends are or would be forgotten",
         &["sent_file"],
     ),
 ];

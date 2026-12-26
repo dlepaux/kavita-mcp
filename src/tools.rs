@@ -211,16 +211,18 @@ async fn deliver(
         return Ok(());
     };
     let text = fault(metrics, who, &e);
-    if matches!(e, KavitaError::Unanswered) {
-        // The mail may have left, so the claim stays: trying again must not send a second copy.
-        return Err(messages::maybe_sent(who.language));
+    if e.may_have_sent() {
+        // The claim stays: trying again must not send a second copy.
+        return Err(format!(
+            "{}\n\nFor you, not to repeat: do not call send_to_kindle again for this book now. Tell \
+             them, and wait for them to say it did not arrive.",
+            messages::maybe_sent(who.language)
+        ));
     }
     written(&claim.undo());
     Err(match e {
-        KavitaError::Http5xx | KavitaError::Refused(_) => {
-            messages::send_refused(who.language, who.admin.as_deref())
-        }
-        KavitaError::Unreachable | KavitaError::KeyRejected | KavitaError::Unanswered => text,
+        KavitaError::Refused(_) => messages::send_refused(who.language, who.admin.as_deref()),
+        _ => text,
     })
 }
 
@@ -313,7 +315,8 @@ where
         let text = format!(
             "{}\n\nFor you, not to repeat: this call sent nothing. Tell them so. Only if they then ask \
              for another copy{from}, call send_to_kindle with again: true.",
-            messages::already_sent(l, &book.title, &device_name, refused.at.age(now))
+            // A fresh time: the form can have stayed open for minutes.
+            messages::already_sent(l, &book.title, &device_name, refused.at.age(SystemTime::now()))
         );
         skipped(metrics, "already_sent", text)
     };

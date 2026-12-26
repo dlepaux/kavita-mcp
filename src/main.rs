@@ -30,8 +30,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let config = Config::from_vars(&std::env::vars().collect())?;
+    let metrics = Metrics::new();
     let sent = match config.sent_file {
-        Some(file) => Sent::open(file.clone(), config.resend)
+        Some(file) => Sent::open(file.clone(), config.resend, &metrics)
             .map_err(|e| format!("KAVITA_MCP_SENT_FILE {}: {e}", file.display()))?,
         None => {
             tracing::warn!("KAVITA_MCP_SENT_FILE is unset: a restart forgets what was sent");
@@ -40,7 +41,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let app = Arc::new(App {
         kavita: Kavita::new(&config.kavita_url, KAVITA_TIMEOUT),
-        metrics: Metrics::new(),
+        metrics,
         handles: Handles::default(),
         sent,
         send_size_limit: config.send_size_limit,

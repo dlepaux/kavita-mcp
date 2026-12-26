@@ -27,9 +27,9 @@ kavita-mcp remembers each send, per book and per Kindle:
 | 5 minutes to 24 hours | is sent only with `again: true`, and the confirmation says it is another copy |
 | over 24 hours | is an ordinary send |
 
-A refusal says which book was held back, and when it was sent. A send Kavita answered with an error is
-forgotten, so it can be tried again at once; one Kavita never answered counts as sent, since the mail
-may have left. Set `KAVITA_MCP_SENT_FILE` on a volume, or a restart forgets every send.
+A refusal says which book was held back, and when it was sent. A send Kavita refused (a 4xx) is
+forgotten, so it can be tried again at once. One that ended in a timeout or a 5xx counts as sent, since
+the mail may have left. Set `KAVITA_MCP_SENT_FILE` on a volume, or a restart forgets every send.
 
 Both tools take an optional `language`: the code of the language the person wrote in. What the person
 reads is worded in it when `locales/` has that language, and in their own language otherwise. A
@@ -60,14 +60,14 @@ All on `KAVITA_MCP_ADDR`.
 | `KAVITA_MCP_ADMIN_NAME` | unset | The name people are told to contact when Kavita needs fixing ("Tell Bob."). Unset, the sentences say "your Kavita admin". At most 64 characters. |
 | `KAVITA_SEND_SIZE_LIMIT_BYTES` | `26214400` | A book at or over this size is refused. Match Kavita's own email size limit. |
 | `KAVITA_MCP_SENT_FILE` | unset | Where recent sends are remembered, such as `/data/sent.json`. Unset, they are in memory only. The image's `/data` is writable by its user. |
-| `KAVITA_MCP_RESEND_COOLDOWN_SECONDS` | `300` | How long a repeat is refused, even with `again: true` |
+| `KAVITA_MCP_RESEND_COOLDOWN_SECONDS` | `300` | How long a repeat is refused, even with `again: true`. Keep it above 190, the time Kavita gets to answer, or a repeat can go out while the first send is still running. |
 | `KAVITA_MCP_RESEND_WINDOW_SECONDS` | `86400` | How long a repeat needs `again: true`. Not under the cooldown. |
 | `KAVITA_MCP_ADDR` | `0.0.0.0:8080` | Listen address |
 | `RUST_LOG` | `info` | Log filter ([`tracing-subscriber` syntax](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html)) |
 
 The server refuses to start when a required variable is empty, the identities file is invalid, an
 identity has no key, a `KAVITA_MCP_KEY_*` variable has no identity, or the sent file cannot be read
-and written.
+or written. A damaged sent file is only logged and counted.
 
 The identities file, one entry per person (see [`examples/identities.yml`](examples/identities.yml)):
 
@@ -161,7 +161,7 @@ read the first increase.
 | `kavita_mcp_send_skipped_total` | `unknown_handle`, `no_kindle`, `format`, `too_large`, `already_sent`, `declined` (user outcomes) |
 | `kavita_mcp_language_skipped_total` | `unsupported_language` (the model named a language with no file in `locales/`, so the person read their own) |
 | `kavita_mcp_sent_total` | `kindle` (a send Kavita accepted; no label names the person) |
-| `kavita_mcp_state_failures_total` | `sent_file` (a send was not written to `KAVITA_MCP_SENT_FILE`: a restart would forget it) |
+| `kavita_mcp_state_failures_total` | `sent_file` (`KAVITA_MCP_SENT_FILE` was damaged at start-up, or a send was not written to it) |
 
 ## Development
 
