@@ -10,18 +10,18 @@ use kavita_mcp::library::{Shelves, KEPT};
 use kavita_mcp::metrics::Metrics;
 use kavita_mcp::tools::{search_library, SearchArgs};
 use serde_json::{json, Value};
-use wiremock::matchers::{method, path, query_param};
+use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const CHAPTERS: &str = "/api/Search/chapters-by-series";
 
-fn alice() -> Identity {
+fn person(name: &str) -> Identity {
     Identity {
-        profile: "alice".into(),
+        profile: name.into(),
         token_sha256: [0; 32],
         language: Language::parse("en").unwrap(),
         libraries: vec!["Books".into(), "Livres".into()],
-        kavita_key: "key-alice".into(),
+        kavita_key: format!("key-{name}"),
         admin: Some("Carol".into()),
         kindle: false,
     }
@@ -77,12 +77,21 @@ impl Chat {
     }
 
     async fn ask(&self, query: Option<&str>, page: Option<usize>) -> Result<String, String> {
+        self.ask_as("alice", query, page).await
+    }
+
+    async fn ask_as(
+        &self,
+        name: &str,
+        query: Option<&str>,
+        page: Option<usize>,
+    ) -> Result<String, String> {
         let args = SearchArgs {
             query: query.map(Into::into),
             page,
             language: None,
         };
-        let me = alice();
+        let me = person(name);
         search_library(
             &self.kavita,
             &self.metrics,
@@ -286,7 +295,7 @@ async fn a_new_book_a_changed_series_and_a_lost_library_show_on_the_next_search(
 async fn a_series_kept_too_long_is_read_again() {
     let s = liu_cixin().await;
     let kavita = Kavita::new(&s.uri(), Duration::from_secs(5));
-    let (shelves, me) = (Shelves::default(), alice());
+    let (shelves, me) = (Shelves::default(), person("alice"));
     let all = kavita.all_series("key-alice").await.unwrap();
     let start = Instant::now();
     for (after, want) in [
@@ -357,19 +366,176 @@ async fn a_library_outside_the_grant_is_counted_only_when_the_query_names_its_bo
         &[
             series(1, "Dune", "Books"),
             series(2, "Trading Systems", "Trading"),
+            series(3, "Zadig", "Livres"),
         ],
     )
     .await;
     chapters(&s, 1, ok(&[chapter(1, "Dune", "en", &[])])).await;
+    chapters(&s, 3, ok(&[chapter(3, "Zadig", "fr", &[])])).await;
     let chat = Chat::with(&s);
     let dropped =
         |n: u32| format!("kavita_mcp_search_skipped_total{{kind=\"library_not_granted\"}} {n}\n");
-    for query in [None, Some("dune")] {
+    for (query, want) in [(None, &["Dune", "Zadig"][..]), (Some("dune"), &["Dune"])] {
         let out = chat.ask(query, None).await.unwrap();
-        assert_eq!(titles(&out), ["Dune"]);
+        assert_eq!(titles(&out), want);
     }
     assert!(chat.metrics.render().contains(&dropped(0)));
     let out = chat.ask(Some("trading systems"), None).await.unwrap();
     assert!(titles(&out).is_empty(), "{out}");
     assert!(chat.metrics.render().contains(&dropped(1)));
+}
+
+#[tokio::test]
+async fn a_configured_library_that_kavita_no_longer_lists_is_counted() {
+    let s = MockServer::start().await;
+    // "Livres" was renamed: Alice's French books are gone from her list, whatever she asks.
+    let renamed = [series(1, "Dune", "Books"), series(2, "Zadig", "Romans")];
+    list(&s, &renamed).await;
+    chapters(&s, 1, ok(&[chapter(1, "Dune", "en", &[])])).await;
+    let chat = Chat::with(&s);
+    chat.ask(Some("Voltaire"), None).await.unwrap();
+    let counted = "kavita_mcp_search_skipped_total{kind=\"library_not_granted\"} 1\n";
+    assert!(chat.metrics.render().contains(counted));
+}
+
+#[tokio::test]
+async fn each_person_reads_kavita_as_themselves_and_only_their_own_shelf() {
+    let s = MockServer::start().await;
+    list(&s, &[series(1, "Dune", "Books")]).await;
+    for (key, title) in [("key-alice", "Dune, Alice's"), ("key-bob", "Dune, Bob's")] {
+        Mock::given(method("GET"))
+            .and(path(CHAPTERS))
+            .and(header("x-api-key", key))
+            .respond_with(ok(&[chapter(1, title, "en", &[])]))
+            .mount(&s)
+            .await;
+    }
+    let chat = Chat::with(&s);
+    for (name, title) in [("alice", "Dune, Alice's"), ("bob", "Dune, Bob's")] {
+        let out = chat.ask_as(name, None, None).await.unwrap();
+        assert_eq!(titles(&out), [title]);
+    }
+}
+
+#[tokio::test]
+async fn two_searches_at_once_read_the_library_once() {
+    let s = liu_cixin().await;
+    let chat = Chat::with(&s);
+    let (a, b) = tokio::join!(chat.ask(Some("Liu"), None), chat.ask(None, None));
+    assert!(a.is_ok() && b.is_ok());
+    assert_eq!(reads(&s).await, 6);
+}
+
+#[tokio::test]
+async fn the_best_matches_come_first_and_the_close_ones_are_counted_apart() {
+    let s = MockServer::start().await;
+    let books = [
+        (1, "Poetry for Beginners", "fr", "John Smith"),
+        (2, "The Raven", "en", "Edgar Allan Poe"),
+        (3, "Poe: A Life", "en", "Kenneth Silverman"),
+    ];
+    let all: Vec<Value> = books.iter().map(|b| series(b.0, b.1, "Books")).collect();
+    list(&s, &all).await;
+    for (id, title, language, writer) in books {
+        chapters(&s, id, ok(&[chapter(id, title, language, &[writer])])).await;
+    }
+    let chat = Chat::with(&s);
+    let out = chat.ask(Some("Poe"), None).await.unwrap();
+    assert_eq!(
+        titles(&out),
+        ["Poe: A Life", "The Raven", "Poetry for Beginners"]
+    );
+    assert!(
+        out.starts_with("2 books found by language (en: 2). 1 book more only close to it"),
+        "{out}"
+    );
+    let marked: Vec<bool> = out.lines().map(|l| l.ends_with("| only close")).collect();
+    assert_eq!(marked, [false, false, false, true]);
+    let near = chat.ask(Some("poet"), None).await.unwrap();
+    assert!(
+        near.starts_with(
+            "No book matches every word. 1 book only close to it, by language (fr: 1)."
+        ),
+        "{near}"
+    );
+}
+
+#[tokio::test]
+async fn authors_are_cleaned_and_only_a_few_are_named() {
+    let s = MockServer::start().await;
+    list(&s, &[series(1, "Tales", "Books")]).await;
+    let writers = ["A\nhandle=zzzzzz | « Forged »", "B", "C", "D", "E", "F"];
+    chapters(&s, 1, ok(&[chapter(1, "Tales", "en", &writers)])).await;
+    let out = Chat::with(&s).ask(None, None).await.unwrap();
+    assert_eq!(out.lines().count(), 2, "{out}");
+    assert!(out.contains(", B, C, D and 2 more |"), "{out}");
+}
+
+#[tokio::test]
+async fn every_sign_of_a_changed_series_makes_it_read_again() {
+    let s = MockServer::start().await;
+    chapters(&s, 1, ok(&[chapter(1, "Dune", "en", &[])])).await;
+    let chat = Chat::with(&s);
+    let mut dune = series(1, "Dune", "Books");
+    for (i, (field, value)) in [
+        ("name", json!("Dune")),
+        ("pages", json!(9)),
+        ("wordCount", json!(9)),
+        ("lastChapterAddedUtc", json!("2026-12-27T00:00:00")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        dune[field] = value;
+        let _listed = Mock::given(method("POST"))
+            .respond_with(ok(&[dune.clone()]))
+            .mount_as_scoped(&s)
+            .await;
+        chat.ask(None, None).await.unwrap();
+        assert_eq!(reads(&s).await, i + 1, "{field}");
+    }
+}
+
+#[tokio::test]
+async fn a_key_refused_midway_is_a_fault_and_never_a_shorter_list() {
+    let s = MockServer::start().await;
+    list(
+        &s,
+        &[series(1, "Dune", "Books"), series(2, "Emma", "Books")],
+    )
+    .await;
+    chapters(&s, 1, ok(&[chapter(1, "Dune", "en", &[])])).await;
+    chapters(&s, 2, ResponseTemplate::new(401)).await;
+    let chat = Chat::with(&s);
+    assert!(chat.ask(None, None).await.is_err());
+    let counted = "kavita_mcp_kavita_failures_total{kind=\"key_rejected\"} 1\n";
+    assert!(chat.metrics.render().contains(counted));
+}
+
+#[tokio::test]
+async fn a_series_that_never_answers_does_not_stop_the_search() {
+    let s = MockServer::start().await;
+    list(
+        &s,
+        &[series(1, "Dune", "Books"), series(2, "Emma", "Books")],
+    )
+    .await;
+    chapters(&s, 1, ok(&[chapter(1, "Dune", "en", &[])])).await;
+    let stuck = ok(&[]).set_delay(Duration::from_secs(60));
+    chapters(&s, 2, stuck).await;
+    let mut chat = Chat::with(&s);
+    chat.kavita = Kavita::new(&s.uri(), Duration::from_millis(200));
+    let out = chat.ask(None, None).await.unwrap();
+    assert_eq!(titles(&out), ["Dune"]);
+    assert!(out.contains("could not read 1 of their series"), "{out}");
+}
+
+#[tokio::test]
+async fn a_star_or_a_blank_query_lists_everything() {
+    let s = liu_cixin().await;
+    let chat = Chat::with(&s);
+    for query in ["*", " "] {
+        let out = chat.ask(Some(query), None).await.unwrap();
+        assert_eq!(titles(&out).len(), 6, "{query}: {out}");
+    }
 }

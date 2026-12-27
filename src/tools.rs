@@ -143,25 +143,42 @@ pub struct SearchArgs {
 /// The series in the person's configured libraries. Kavita already scopes its list to the person; the
 /// configured grant is the second check, and a book only becomes sendable by surviving it (a handle is
 /// minted in `search_library`, nowhere else).
+///
+/// A series outside the grant is ordinary, since Kavita may show a person more than their chat is given.
+/// Two cases are not, and count: the query names it, or a granted library is not in the list while
+/// others are, as when it was renamed in Kavita, which would hide all its books without a word.
 fn granted(
     metrics: &Metrics,
     who: &Identity,
     query: Option<&Query>,
     all: Vec<Series>,
 ) -> Vec<Series> {
-    all.into_iter()
-        .filter(|s| {
-            let ok = who.libraries.contains(&s.library_name);
-            // Counted only when the query names it: every list holds the whole library, so a series
-            // merely being there says nothing new each time.
-            if !ok && query.is_some_and(|q| q.fit(s, None).is_some()) {
-                metrics.inc(SEARCH_SKIPPED, "library_not_granted");
-                tracing::warn!(profile = %who.profile, library = %clean(&s.library_name, MAX_NAME),
-                               "search hit outside the configured grant: Kavita and the configuration disagree");
-            }
-            ok
-        })
-        .collect()
+    let missing = who
+        .libraries
+        .iter()
+        .find(|l| all.iter().all(|s| s.library_name != **l));
+    let (granted, outside): (Vec<_>, Vec<_>) = all
+        .into_iter()
+        .partition(|s| who.libraries.contains(&s.library_name));
+    for s in &outside {
+        if query.is_some_and(|q| matches!(q.fit(s, None), Some(Fit::Title))) {
+            metrics.inc(SEARCH_SKIPPED, "library_not_granted");
+            tracing::warn!(profile = %who.profile, library = %clean(&s.library_name, MAX_NAME),
+                           "search hit outside the configured grant: Kavita and the configuration disagree");
+        }
+    }
+    if let (Some(library), false) = (missing, outside.is_empty()) {
+        metrics.inc(SEARCH_SKIPPED, "library_not_granted");
+        tracing::warn!(profile = %who.profile, library = %clean(library, MAX_NAME),
+                       "a configured library has no series in Kavita, which lists others: was it renamed?");
+    }
+    granted
+}
+
+struct Hit<'a> {
+    series: &'a Series,
+    chapter: &'a Chapter,
+    close: bool,
 }
 
 /// The books the query names, best first, else in Kavita's own order; every book when there is no query.
@@ -169,45 +186,67 @@ fn matching<'a>(
     query: Option<&Query>,
     series: &'a [Series],
     contents: &'a library::Contents,
-) -> Vec<(&'a Series, &'a Chapter)> {
-    let books = series
+) -> Vec<Hit<'a>> {
+    let mut hits: Vec<(Fit, Hit)> = series
         .iter()
-        .flat_map(|s| contents.chapters(s.id).iter().map(move |c| (s, c)));
-    let Some(query) = query else {
-        return books.collect();
-    };
-    let mut hits: Vec<_> = books
-        .filter_map(|(s, c)| query.fit(s, Some(c)).map(|fit| (fit, s, c)))
+        .flat_map(|s| contents.chapters(s.id).iter().map(move |c| (s, c)))
+        .filter_map(|(series, chapter)| {
+            let fit = query.map_or(Some(Fit::Title), |q| q.fit(series, Some(chapter)))?;
+            let close = fit == Fit::Close;
+            Some((
+                fit,
+                Hit {
+                    series,
+                    chapter,
+                    close,
+                },
+            ))
+        })
         .collect();
-    hits.sort_by_key(|(fit, ..)| *fit);
-    if hits.first().is_some_and(|(fit, ..)| *fit != Fit::Inside) {
-        hits.retain(|(fit, ..)| *fit != Fit::Inside);
+    hits.sort_by_key(|(fit, _)| *fit);
+    hits.into_iter().map(|(_, hit)| hit).collect()
+}
+
+fn count(n: usize) -> String {
+    match n {
+        1 => "1 book".into(),
+        n => format!("{n} books"),
     }
-    hits.into_iter().map(|(_, s, c)| (s, c)).collect()
 }
 
 /// How many books, in which languages: the answer to "how many French books do I have", and what tells
-/// the model a page is not the whole list. In English, as text only the model reads.
-fn summary(hits: &[(&Series, &Chapter)], page: usize, pages: usize) -> String {
+/// the model a page is not the whole list. The books that only come close are counted apart, or "how
+/// many by Poe" would include a poetry handbook. In English, as text only the model reads.
+fn summary(hits: &[Hit], page: usize, pages: usize) -> String {
+    let close = hits.iter().filter(|h| h.close).count();
+    let exact = hits.len() - close;
     let mut by_language: BTreeMap<String, usize> = BTreeMap::new();
-    for (_, ch) in hits {
-        *by_language.entry(language_of(ch)).or_default() += 1;
+    for h in hits.iter().filter(|h| !h.close || exact == 0) {
+        *by_language.entry(language_of(h.chapter)).or_default() += 1;
     }
-    let mut counts: Vec<_> = by_language.into_iter().collect();
-    counts.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
-    let counts: Vec<String> = counts.iter().map(|(l, n)| format!("{l}: {n}")).collect();
-    let more = match page {
-        p if p < pages => format!(" Call again with page: {} for the next ones.", p + 1),
-        _ => String::new(),
+    let mut languages: Vec<_> = by_language.into_iter().collect();
+    languages.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    let languages: Vec<String> = languages.iter().map(|(l, n)| format!("{l}: {n}")).collect();
+    let languages = languages.join(", ");
+    let found = match (exact, close) {
+        (0, _) => format!(
+            "No book matches every word. {} only close to it, by language ({languages}).",
+            count(close)
+        ),
+        (_, 0) => format!("{} found by language ({languages}).", count(exact)),
+        _ => format!(
+            "{} found by language ({languages}). {} more only close to it, listed last and marked: do \
+             not count them.",
+            count(exact),
+            count(close)
+        ),
     };
-    format!(
-        "{} found by language ({}). Page {page} of {pages}.{more}",
-        match hits.len() {
-            1 => "1 book".into(),
-            n => format!("{n} books"),
-        },
-        counts.join(", "),
-    )
+    let more = if page < pages {
+        format!(" Call again with page: {} for the next ones.", page + 1)
+    } else {
+        String::new()
+    };
+    format!("{found} Page {page} of {pages}.{more}")
 }
 
 /// # Errors
@@ -222,10 +261,9 @@ pub async fn search_library(
     limit: u64,
 ) -> Result<String, String> {
     let who = &writing_in(who, args.language.as_deref(), metrics);
-    // Blank is the model leaving the argument empty: no query, so every book.
-    let asked = args.query.map(|q| clean(q.trim(), MAX_QUERY));
-    let asked = asked.filter(|q| !q.is_empty());
-    let query = asked.as_deref().map(Query::new);
+    let asked = clean(args.query.as_deref().unwrap_or("*").trim(), MAX_QUERY);
+    // Blank, or a "*", is the model naming nothing: every book.
+    let query = Query::new(&asked);
     let all = kavita
         .all_series(&who.kavita_key)
         .await
@@ -254,7 +292,7 @@ pub async fn search_library(
              language. Try fewer words, the author alone, or a web search for the title in the other \
              languages it is sold in. If it is still not here, they do not have it: offer to request \
              it if you can.{incomplete}",
-            messages::nothing_found(who.language, asked.as_deref().unwrap_or("*"))
+            messages::nothing_found(who.language, &asked)
         ));
     }
     let pages = hits.len().div_ceil(PAGE);
@@ -262,11 +300,17 @@ pub async fn search_library(
     let page = args.page.unwrap_or(1).clamp(1, pages);
     let now = Instant::now();
     let mut lines = vec![summary(&hits, page, pages)];
-    for (s, ch) in hits.iter().skip((page - 1) * PAGE).take(PAGE) {
-        let b = book_of(s, ch);
-        let line = book_line(who, s, ch, &b, limit);
+    for h in hits.iter().skip((page - 1) * PAGE).take(PAGE) {
+        let b = book_of(h.series, h.chapter);
+        let line = book_line(who, h.series, h.chapter, &b, limit);
         let handle = handles.mint(&who.profile, b, now);
-        lines.push(format!("handle={handle} {line}"));
+        // Without an exact match the summary already says so of every line.
+        let close = if h.close && !hits[0].close {
+            " | only close"
+        } else {
+            ""
+        };
+        lines.push(format!("handle={handle} {line}{close}"));
     }
     Ok(lines.join("\n") + &incomplete)
 }

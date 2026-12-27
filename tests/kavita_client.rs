@@ -64,32 +64,21 @@ async fn every_request_carries_the_key_as_a_header_and_never_in_the_query() {
     }
 }
 
-/// A page of series, by number, of a library Kavita gives two at a time whatever size is asked for.
-async fn page(server: &MockServer, number: u32, series: serde_json::Value) {
+#[tokio::test]
+async fn every_series_is_read_in_one_call() {
+    let (server, k) = kavita().await;
+    let series: Vec<_> = (1..=1500)
+        .map(|id| json!({"id": id, "name": format!("s{id}"), "libraryName": "Fiction"}))
+        .collect();
+    // 0 is Kavita's "all of them"; left out, a later default could cut the list.
     Mock::given(method("POST"))
         .and(path("/api/Series/all-v2"))
-        .and(query_param("PageNumber", number.to_string()))
+        .and(query_param("PageSize", "0"))
         .respond_with(ResponseTemplate::new(200).set_body_json(series))
-        .mount(server)
+        .expect(1)
+        .mount(&server)
         .await;
-}
-
-#[tokio::test]
-async fn every_page_of_series_is_read_even_when_kavita_caps_the_page() {
-    let (server, k) = kavita().await;
-    let series = |id: u32| json!({"id": id, "name": format!("s{id}"), "libraryName": "Fiction"});
-    page(&server, 1, json!([series(1), series(2)])).await;
-    page(&server, 2, json!([series(3), series(4)])).await;
-    page(&server, 3, json!([series(5)])).await;
-    page(&server, 4, json!([])).await;
-    let ids: Vec<u32> = k
-        .all_series("key-a")
-        .await
-        .unwrap()
-        .iter()
-        .map(|s| s.id)
-        .collect();
-    assert_eq!(ids, [1, 2, 3, 4, 5]);
+    assert_eq!(k.all_series("key-a").await.unwrap().len(), 1500);
 }
 
 #[tokio::test]
@@ -110,13 +99,13 @@ async fn the_persons_own_display_setting_cannot_shorten_the_list() {
 #[tokio::test]
 async fn a_null_in_one_book_does_not_fail_the_whole_library() {
     let (server, k) = kavita().await;
-    page(
-        &server,
-        1,
-        json!([{"id": 1, "name": "Dune", "localizedName": null, "libraryName": "Fiction", "wordCount": null}]),
-    )
-    .await;
-    page(&server, 2, json!([])).await;
+    Mock::given(method("POST"))
+        .and(path("/api/Series/all-v2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"id": 1, "name": "Dune", "localizedName": null, "libraryName": "Fiction", "wordCount": null}
+        ])))
+        .mount(&server)
+        .await;
     Mock::given(method("GET"))
         .and(path("/api/Search/chapters-by-series"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([

@@ -21,16 +21,19 @@ file for it: English and French today, and [another is one JSON file](#add-a-lan
 A search reads every series the person can see in Kavita, and the title, authors and language of each
 book in it, so a book is found by its own title even when its series is named differently.
 
-- The order of the words, accents, case and apostrophes don't matter, and an author is found whether
-  the book file says "Liu Cixin", "Cixin Liu" or "Liu, Cixin" (which Kavita splits into two people).
+- The order of the words, accents, case, apostrophes and the dots of initials don't matter, and an
+  author is found whether the book file says "Liu Cixin", "Cixin Liu" or "Liu, Cixin" (which Kavita
+  splits into two people).
+- A book that only comes close, such as one with a word that starts the same, is listed last and counted
+  apart.
 - A language or an author the book file doesn't name reads "unknown". Correct it in Kavita.
 - Nothing is cut silently: the answer gives the total, and which page to ask for next. If Kavita
   can't read some of the series, the answer says how many.
 
 Kavita gives the books of one series at a time, so a person's first search reads their whole library,
-about 8 seconds for 1,000 books. It is then kept in memory, per person. The list of series is read
-again on every search, so a new or replaced book shows at once. A corrected author or language shows
-within 6 hours, or after a restart.
+about 8 seconds for 1,000 books. It is then kept in memory, per person, for 6 hours. The list of series
+is read again on every search, so a book Kavita added, or a series whose length changed, shows at once.
+Any other correction, such as an author or a language, shows within those 6 hours, or after a restart.
 
 This needs Kavita 0.9.1.4 or later.
 
@@ -135,7 +138,8 @@ Then point an MCP client that supports form elicitation at `http://<host>:8080/m
   header and never in a URL, so Kavita applies that person's own permissions.
 - **Only the person's libraries.** A series outside the libraries configured for the caller is dropped
   before its books are read, even when Kavita returns it (and counted in
-  `kavita_mcp_search_skipped_total` when the search names it).
+  `kavita_mcp_search_skipped_total` when the search names that series, or when a configured library is
+  missing from what Kavita lists, as after a rename).
   `send_to_kindle` accepts only a handle minted by the caller's own search in the last 60 minutes;
   a chapter id, a made-up handle or another person's handle is refused before Kavita is called. So
   kavita-mcp sends only books that appeared in that person's search of their configured libraries.

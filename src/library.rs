@@ -25,6 +25,9 @@ const READS_AT_ONCE: usize = 4;
 /// A few series Kavita cannot read are skipped and told; more than this is Kavita itself failing.
 const MAX_UNREADABLE: usize = 20;
 
+/// One series takes well under a second. A stuck one must not hold the person's whole search.
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
+
 struct Kept {
     stamp: Stamp,
     read: Instant,
@@ -83,12 +86,13 @@ impl Shelves {
             .filter(|s| !shelf.contains_key(&s.id))
             .map(|s| (s.id, s.stamp.clone()))
             .collect();
-        let mut reads =
-            stream::iter(missing)
-                .map(|(id, stamp)| async move {
-                    (id, stamp, kavita.chapters(&who.kavita_key, id).await)
-                })
-                .buffer_unordered(READS_AT_ONCE);
+        let mut reads = stream::iter(missing)
+            .map(|(id, stamp)| async move {
+                let read = kavita.chapters(&who.kavita_key, id);
+                let read = tokio::time::timeout(READ_TIMEOUT, read).await;
+                (id, stamp, read.unwrap_or(Err(KavitaError::Unanswered)))
+            })
+            .buffer_unordered(READS_AT_ONCE);
         let mut unreadable = Vec::new();
         while let Some((id, stamp, read)) = reads.next().await {
             match read {
@@ -100,9 +104,9 @@ impl Shelves {
                     };
                     shelf.insert(id, kept);
                 }
-                Err(e @ (KavitaError::Refused(_) | KavitaError::Http5xx))
-                    if unreadable.len() < MAX_UNREADABLE =>
-                {
+                Err(
+                    e @ (KavitaError::Refused(_) | KavitaError::Http5xx | KavitaError::Unanswered),
+                ) if unreadable.len() < MAX_UNREADABLE => {
                     unreadable.push(e);
                 }
                 Err(e) => return Err(e),
@@ -125,7 +129,11 @@ fn fold(s: &str) -> String {
         .replace('æ', "ae")
         .replace('ß', "ss")
         .replace('ø', "o")
-        .replace('ł', "l");
+        .replace('ł', "l")
+        // Some book files escape their title twice, and Kavita shows it so.
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&");
     DecomposingNormalizerBorrowed::new_nfkd()
         .normalize(&lower)
         .chars()
@@ -139,15 +147,37 @@ fn split(folded: &str) -> impl Iterator<Item = &str> {
         .filter(|w| !w.is_empty())
 }
 
-/// The words of some names. An apostrophe both splits and joins, so "Death's End" is found by
-/// "Death's" and by "Deaths", and "L'équateur" by "équateur" alone.
+fn is_initial(word: &str) -> bool {
+    word.len() == 1 && word.as_bytes()[0].is_ascii_lowercase()
+}
+
+/// The words in order, initials in a row made one: "J. R. R. Tolkien" and "JRR Tolkien" read the same.
+fn join_initials(folded: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut after_initial = false;
+    for word in split(folded) {
+        match out.last_mut() {
+            Some(run) if after_initial && is_initial(word) => run.push_str(word),
+            _ => out.push(word.into()),
+        }
+        after_initial = is_initial(word);
+    }
+    out
+}
+
+/// The two ways to write a name with an apostrophe: "O'Brien" is "o brien", or "obrien".
+fn spellings(name: &str) -> [String; 2] {
+    let split = fold(name);
+    let joined = split.replace(['\'', '’', 'ʼ'], "");
+    [split, joined]
+}
+
+/// Every word some names can be found by.
 fn words<'a>(names: impl IntoIterator<Item = &'a str>) -> HashSet<String> {
     let mut out = HashSet::new();
-    for name in names {
-        let folded = fold(name);
-        out.extend(split(&folded).map(String::from));
-        let joined = folded.replace(['\'', '’', 'ʼ'], "");
-        out.extend(split(&joined).map(String::from));
+    for spelling in names.into_iter().flat_map(spellings) {
+        out.extend(split(&spelling).map(String::from));
+        out.extend(join_initials(&spelling));
     }
     out
 }
@@ -159,22 +189,35 @@ pub enum Fit {
     Title,
     /// Every word is in the title, the series or the authors.
     Author,
-    /// Every word begins one of theirs.
-    Prefix,
-    /// The query is somewhere inside the title or the series: worth showing only when nothing fits better.
-    Inside,
+    /// Only near it: an initial the book does not give, words that merely start the same, or the
+    /// query found inside a longer word.
+    Close,
+}
+
+/// Words that join two names in a query and that a book may write otherwise, or not at all.
+const JOINING: [&str; 5] = ["and", "by", "de", "et", "par"];
+
+/// The words without those `drop` picks, or all of them when nothing else is left.
+fn without(words: &[String], drop: impl Fn(&str) -> bool) -> Vec<String> {
+    let kept: Vec<String> = words.iter().filter(|w| !drop(w)).cloned().collect();
+    if kept.is_empty() {
+        words.to_vec()
+    } else {
+        kept
+    }
 }
 
 pub struct Query {
-    words: Vec<String>,
+    spellings: [Vec<String>; 2],
 }
 
 impl Query {
+    /// `None` when the text has no word in it, such as "*".
     #[must_use]
-    pub fn new(text: &str) -> Self {
-        Self {
-            words: split(&fold(text)).map(String::from).collect(),
-        }
+    pub fn new(text: &str) -> Option<Self> {
+        let spellings =
+            spellings(text).map(|s| without(&join_initials(&s), |w| JOINING.contains(&w)));
+        (!spellings[0].is_empty()).then_some(Self { spellings })
     }
 
     /// Whether the query names this book. Neither the order of the words matters, nor which author
@@ -182,41 +225,34 @@ impl Query {
     /// two people. Without a chapter, only the series is read.
     #[must_use]
     pub fn fit(&self, series: &Series, chapter: Option<&Chapter>) -> Option<Fit> {
-        if self.words.is_empty() {
-            return None;
-        }
+        let (title, range) = chapter.map_or(("", ""), |c| (&c.title_name, &c.range));
         let names = [
             series.name.as_str(),
             &series.original_name,
             &series.localized_name,
-            chapter.map_or("", |c| &c.title_name),
+            title,
+            // An untitled book is shown as its series and this number.
+            if title.is_empty() { range } else { "" },
         ];
         let title = words(names);
-        if self.words.iter().all(|w| title.contains(w)) {
+        let any = |fits: &dyn Fn(&[String]) -> bool| self.spellings.iter().any(|s| fits(s));
+        if any(&|q| q.iter().all(|w| title.contains(w))) {
             return Some(Fit::Title);
         }
         let writers = chapter.map_or(&[][..], |c| &c.writers);
-        let authors = words(writers.iter().map(|p| p.name.as_str()));
-        let both = title.union(&authors);
-        if self
-            .words
-            .iter()
-            .all(|w| title.contains(w) || authors.contains(w))
-        {
+        let mut all = words(writers.iter().map(|p| p.name.as_str()));
+        all.extend(title);
+        if any(&|q| q.iter().all(|w| all.contains(w))) {
             return Some(Fit::Author);
         }
-        if self
-            .words
-            .iter()
-            .all(|w| both.clone().any(|x| x.starts_with(w.as_str())))
-        {
-            return Some(Fit::Prefix);
-        }
-        let joined = self.words.concat();
-        names
-            .iter()
-            .any(|n| split(&fold(n)).collect::<String>().contains(&joined))
-            .then_some(Fit::Inside)
+        let starts = |w: &String| all.iter().any(|x| x.starts_with(w.as_str()));
+        let inside = |q: &[String]| {
+            let q = q.concat();
+            names
+                .iter()
+                .any(|n| split(&fold(n)).collect::<String>().contains(&q))
+        };
+        any(&|q| without(q, is_initial).iter().all(starts) || inside(q)).then_some(Fit::Close)
     }
 }
 
@@ -235,13 +271,18 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn fit(query: &str, series: &str, title: &str, writers: &[&str]) -> Option<Fit> {
-        let s: Series = serde_json::from_value(json!({"id": 1, "name": series})).unwrap();
+    fn book(series: &str, title: &str, writers: &[&str]) -> (Series, Chapter) {
         let people: Vec<_> = writers.iter().map(|w| json!({"name": w})).collect();
-        let c: Chapter =
+        (
+            serde_json::from_value(json!({"id": 1, "name": series})).unwrap(),
             serde_json::from_value(json!({"id": 1, "titleName": title, "writers": people}))
-                .unwrap();
-        Query::new(query).fit(&s, Some(&c))
+                .unwrap(),
+        )
+    }
+
+    fn fit(query: &str, series: &str, title: &str, writers: &[&str]) -> Option<Fit> {
+        let (s, c) = book(series, title, writers);
+        Query::new(query).unwrap().fit(&s, Some(&c))
     }
 
     #[test]
@@ -299,20 +340,72 @@ mod tests {
     }
 
     #[test]
-    fn the_start_of_a_word_and_the_middle_of_a_title_rank_below_whole_words() {
-        assert_eq!(
-            fit("abyss", "Le Bleu des abysses", "", &[]),
-            Some(Fit::Prefix)
-        );
-        assert_eq!(fit("starwars", "Star Wars", "", &[]), Some(Fit::Inside));
-        assert_eq!(fit("体", "三体", "", &[]), Some(Fit::Inside));
-        assert!(Fit::Title < Fit::Author && Fit::Author < Fit::Prefix && Fit::Prefix < Fit::Inside);
+    fn initials_and_apostrophes_are_read_however_they_are_written() {
+        for (query, writers) in [
+            ("JRR Tolkien", &["J.R.R. Tolkien"][..]),
+            ("J.R.R. Tolkien", &["JRR Tolkien"]),
+            ("J. R. R. Tolkien", &["Tolkien, J.R.R."]),
+            ("George RR Martin", &["George R. R. Martin"]),
+            ("JK Rowling", &["J.K. Rowling"]),
+            ("Philip Dick", &["Philip K. Dick"]),
+            ("O'Brien", &["Tim OBrien"]),
+            ("OBrien", &["Tim O'Brien"]),
+            (
+                "Terry Pratchett and Neil Gaiman",
+                &["Terry Pratchett", "Neil Gaiman"],
+            ),
+            ("Dune by Frank Herbert", &["Frank Herbert"]),
+        ] {
+            assert_eq!(
+                fit(query, "Dune", "", writers),
+                Some(Fit::Author),
+                "{query} against {writers:?}"
+            );
+        }
+        // An initial the book does not give is near, not the same: it could be someone else.
+        let dick = fit("Philip K. Dick", "Ubik", "", &["Philip Dick"]);
+        assert_eq!(dick, Some(Fit::Close));
     }
 
     #[test]
-    fn a_query_with_no_word_in_it_names_nothing() {
-        for query in ["", "?!", "«»"] {
-            assert_eq!(fit(query, "Dune", "Dune", &[]), None, "{query}");
+    fn a_title_is_found_however_its_file_escapes_or_joins_it() {
+        for (query, title) in [
+            ("Pride and Prejudice", "Pride &amp; Prejudice"),
+            ("Old Mans War", "Old Man&apos;s War"),
+            ("And", "And"),
+        ] {
+            assert_eq!(fit(query, title, "", &[]), Some(Fit::Title), "{query}");
+        }
+    }
+
+    #[test]
+    fn a_book_is_found_by_every_name_of_its_series_and_by_the_number_it_is_shown_with() {
+        let s: Series = serde_json::from_value(json!({"id": 1, "name": "Attack on Titan",
+            "originalName": "Shingeki no Kyojin", "localizedName": "L'Attaque des Titans"}))
+        .unwrap();
+        let c: Chapter = serde_json::from_value(json!({"id": 1, "range": "2"})).unwrap();
+        for query in ["shingeki", "attaque titans", "Attack on Titan 2"] {
+            let fit = Query::new(query).unwrap().fit(&s, Some(&c));
+            assert_eq!(fit, Some(Fit::Title), "{query}");
+        }
+    }
+
+    #[test]
+    fn the_start_of_a_word_and_the_middle_of_a_title_are_only_close() {
+        for (query, title) in [
+            ("abyss", "Le Bleu des abysses"),
+            ("starwars", "Star Wars"),
+            ("体", "三体"),
+        ] {
+            assert_eq!(fit(query, title, "", &[]), Some(Fit::Close), "{query}");
+        }
+        assert!(Fit::Title < Fit::Author && Fit::Author < Fit::Close);
+    }
+
+    #[test]
+    fn a_text_with_no_word_in_it_is_no_query() {
+        for text in ["", "*", "?!", "«»"] {
+            assert!(Query::new(text).is_none(), "{text}");
         }
     }
 

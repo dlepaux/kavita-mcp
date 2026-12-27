@@ -1,7 +1,6 @@
 //! Kavita as the calling person: their key on every request as `x-api-key`, never in a URL, where it
 //! would land in a reverse proxy's access log.
 
-use std::collections::HashSet;
 use std::time::Duration;
 
 use reqwest::{Method, StatusCode};
@@ -195,13 +194,13 @@ pub struct Device {
     pub platform: u8,
 }
 
-const SERIES_PER_PAGE: usize = 1000;
-/// Bounds the paging loop, far above any real library.
-const MAX_SERIES_PAGES: usize = 200;
-
 fn decode<T: DeserializeOwned>(path: &str, text: &str) -> Result<T, KavitaError> {
-    serde_json::from_str(text)
-        .map_err(|e| KavitaError::Refused(format!("{path}: undecodable body: {e}")))
+    serde_json::from_str(text).map_err(|e| {
+        KavitaError::Refused(format!(
+            "{path}: undecodable body: {}",
+            for_log(&e.to_string())
+        ))
+    })
 }
 
 pub struct Kavita {
@@ -287,26 +286,15 @@ impl Kavita {
             "sortOptions": {"sortField": 1, "isAscending": true},
             "limitTo": 0
         });
-        let (mut all, mut seen) = (Vec::new(), HashSet::new());
-        for page in 1..=MAX_SERIES_PAGES {
-            let query = [
-                ("PageNumber", page.to_string()),
-                ("PageSize", SERIES_PER_PAGE.to_string()),
-            ];
-            let text = self
-                .call(key, Method::POST, path, &query, Some(filter.clone()))
-                .await?;
-            let before = all.len();
-            let read: Vec<Series> = decode(path, &text)?;
-            all.extend(read.into_iter().filter(|s| seen.insert(s.id)));
-            // Not "a short page": Kavita may cap the page below the size asked for.
-            if all.len() == before {
-                return Ok(all);
-            }
-        }
-        Err(KavitaError::Refused(format!(
-            "{path}: still more series after {MAX_SERIES_PAGES} pages"
-        )))
+        // A size of 0 is Kavita's own "all of them". Pages could skip a series added between two of them.
+        let query = [
+            ("PageNumber", "1".to_string()),
+            ("PageSize", "0".to_string()),
+        ];
+        let text = self
+            .call(key, Method::POST, path, &query, Some(filter))
+            .await?;
+        decode(path, &text)
     }
 
     /// # Errors
