@@ -239,11 +239,10 @@ impl Reading {
     /// `initials` are the words of the text that `undotted_initials` found.
     fn new(text: &str, initials: &HashSet<String>) -> Self {
         let words: Vec<&str> = split(text).collect();
-        // A first "de" joins nothing, it is a name: "De Gaulle", "D. E. Stevenson" once joined.
-        // Neither does one that is the whole query: "And" is a title too.
-        let all_join = words.iter().all(|w| JOINING.contains(w));
+        // The first word joins nothing, it is part of a name: "De Gaulle", "By the Sea". Nor do the
+        // initials of "Stevenson, DE", while "AND" is only a loud "and".
         let joins = |(i, w): (usize, &str)| {
-            JOINING.contains(&w) && !all_join && !initials.contains(w) && !(i == 0 && w == "de")
+            i > 0 && JOINING.contains(&w) && !(w.len() == 2 && w != "by" && initials.contains(w))
         };
         let mut exact = Vec::new();
         let mut from = 0;
@@ -299,7 +298,8 @@ impl Query {
             return Some(Fit::Title);
         }
         let writers = chapter.map_or(&[][..], |c| &c.writers);
-        let mut all = words(writers.iter().map(|p| p.name.as_str()));
+        let people = words(writers.iter().map(|p| p.name.as_str()));
+        let mut all = people.clone();
         all.extend(title);
         if every_word_in(&all) {
             return Some(Fit::Author);
@@ -308,7 +308,8 @@ impl Query {
         let close = self.readings.iter().any(|r| {
             let joined = r.exact.concat();
             r.exact.iter().all(starts)
-                || (!r.loose.is_empty() && r.loose.iter().all(starts))
+                // Only a person has initials to leave out: "The BFG" is not near every "The".
+                || (r.loose.iter().any(|w| people.contains(w)) && r.loose.iter().all(starts))
                 || names
                     .iter()
                     .any(|n| split(&fold(n)).collect::<String>().contains(&joined))
@@ -416,7 +417,7 @@ mod tests {
                 &["Terry Pratchett", "Neil Gaiman"],
             ),
             ("Dune by Frank Herbert", &["Frank Herbert"]),
-            ("by Frank Herbert", &["Frank Herbert"]),
+            ("Dune BY Frank Herbert", &["Frank Herbert"]),
             ("Malcolm X by A. Haley", &["Malcolm X", "A. Haley"]),
             ("Stevenson, DE", &["D.E. Stevenson"]),
         ] {
@@ -448,6 +449,7 @@ mod tests {
         // Short words that are not initials still count, and initials alone are near nothing.
         for (query, writer) in [
             ("De Gaulle", "Yvonne Gaulle"),
+            ("By Gaulle", "Yvonne Gaulle"),
             ("Ann Leckie", "John Leckie"),
             ("ANN LECKIE", "John Leckie"),
             ("J.K.", "Philip Dick"),
@@ -464,6 +466,7 @@ mod tests {
             ("Pride and Prejudice", "Pride &amp; Prejudice"),
             ("Old Mans War", "Old Man&apos;s War"),
             ("And", "And"),
+            ("Pride AND Prejudice", "Pride &amp; Prejudice"),
         ] {
             assert_eq!(fit(query, title, "", &[]), Some(Fit::Title), "{query}");
         }
@@ -491,6 +494,17 @@ mod tests {
             assert_eq!(fit(query, title, "", &[]), Some(Fit::Close), "{query}");
         }
         assert!(Fit::Title < Fit::Author && Fit::Author < Fit::Close);
+    }
+
+    #[test]
+    fn a_short_word_in_a_title_does_not_make_the_rest_of_it_enough() {
+        for (query, title) in [
+            ("The BFG", "The Grace of Kings"),
+            ("Dr No", "North and South"),
+            ("Plan B", "Planetfall"),
+        ] {
+            assert_eq!(fit(query, title, "", &["Ken Liu"]), None, "{query}");
+        }
     }
 
     #[test]
