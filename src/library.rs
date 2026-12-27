@@ -38,8 +38,8 @@ type Shelf = HashMap<u32, Kept>;
 
 /// Per person, never shared: Kavita decides what each of them sees. The inner lock is held while a
 /// shelf is filled, so two searches at once read the library once.
-#[derive(Default)]
 pub struct Shelves {
+    read_timeout: Duration,
     by_person: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Shelf>>>>,
 }
 
@@ -57,7 +57,21 @@ impl Contents {
     }
 }
 
+impl Default for Shelves {
+    fn default() -> Self {
+        Self::new(READ_TIMEOUT)
+    }
+}
+
 impl Shelves {
+    #[must_use]
+    pub fn new(read_timeout: Duration) -> Self {
+        Self {
+            read_timeout,
+            by_person: Mutex::default(),
+        }
+    }
+
     /// The books of `series`, reading from Kavita only those that are new, changed or kept too long.
     ///
     /// # Errors
@@ -89,7 +103,7 @@ impl Shelves {
         let mut reads = stream::iter(missing)
             .map(|(id, stamp)| async move {
                 let read = kavita.chapters(&who.kavita_key, id);
-                let read = tokio::time::timeout(READ_TIMEOUT, read).await;
+                let read = tokio::time::timeout(self.read_timeout, read).await;
                 (id, stamp, read.unwrap_or(Err(KavitaError::Unanswered)))
             })
             .buffer_unordered(READS_AT_ONCE);
@@ -152,10 +166,10 @@ fn is_initial(word: &str) -> bool {
 }
 
 /// The words in order, initials in a row made one: "J. R. R. Tolkien" and "JRR Tolkien" read the same.
-fn join_initials(folded: &str) -> Vec<String> {
+fn join_initials<'a>(words: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut after_initial = false;
-    for word in split(folded) {
+    for word in words {
         match out.last_mut() {
             Some(run) if after_initial && is_initial(word) => run.push_str(word),
             _ => out.push(word.into()),
@@ -177,7 +191,7 @@ fn words<'a>(names: impl IntoIterator<Item = &'a str>) -> HashSet<String> {
     let mut out = HashSet::new();
     for spelling in names.into_iter().flat_map(spellings) {
         out.extend(split(&spelling).map(String::from));
-        out.extend(join_initials(&spelling));
+        out.extend(join_initials(split(&spelling)));
     }
     out
 }
@@ -197,27 +211,44 @@ pub enum Fit {
 /// Words that join two names in a query and that a book may write otherwise, or not at all.
 const JOINING: [&str; 5] = ["and", "by", "de", "et", "par"];
 
-/// The words without those `drop` picks, or all of them when nothing else is left.
-fn without(words: &[String], drop: impl Fn(&str) -> bool) -> Vec<String> {
-    let kept: Vec<String> = words.iter().filter(|w| !drop(w)).cloned().collect();
-    if kept.is_empty() {
-        words.to_vec()
-    } else {
-        kept
+/// One way to read the text of a query.
+struct Reading {
+    /// The words, initials in a row made one.
+    exact: Vec<String>,
+    /// The words without any initial, which a book may leave out or spell in full.
+    loose: Vec<String>,
+}
+
+impl Reading {
+    fn new(text: &str) -> Self {
+        // The first word joins nothing: it is a name, as in "De Gaulle". Dropped before the initials are
+        // joined, or "D. E. Stevenson" would lose its "de" and be anyone called Stevenson.
+        let words: Vec<&str> = split(text)
+            .enumerate()
+            .filter(|(i, w)| *i == 0 || !JOINING.contains(w))
+            .map(|(_, w)| w)
+            .collect();
+        Self {
+            loose: words
+                .iter()
+                .filter(|w| !is_initial(w))
+                .map(|w| (*w).into())
+                .collect(),
+            exact: join_initials(words),
+        }
     }
 }
 
 pub struct Query {
-    spellings: [Vec<String>; 2],
+    readings: [Reading; 2],
 }
 
 impl Query {
     /// `None` when the text has no word in it, such as "*".
     #[must_use]
     pub fn new(text: &str) -> Option<Self> {
-        let spellings =
-            spellings(text).map(|s| without(&join_initials(&s), |w| JOINING.contains(&w)));
-        (!spellings[0].is_empty()).then_some(Self { spellings })
+        let readings = spellings(text).map(|s| Reading::new(&s));
+        (!readings[0].exact.is_empty()).then_some(Self { readings })
     }
 
     /// Whether the query names this book. Neither the order of the words matters, nor which author
@@ -235,24 +266,30 @@ impl Query {
             if title.is_empty() { range } else { "" },
         ];
         let title = words(names);
-        let any = |fits: &dyn Fn(&[String]) -> bool| self.spellings.iter().any(|s| fits(s));
-        if any(&|q| q.iter().all(|w| title.contains(w))) {
+        let every_word_in = |known: &HashSet<String>| {
+            self.readings
+                .iter()
+                .any(|r| r.exact.iter().all(|w| known.contains(w)))
+        };
+        if every_word_in(&title) {
             return Some(Fit::Title);
         }
         let writers = chapter.map_or(&[][..], |c| &c.writers);
         let mut all = words(writers.iter().map(|p| p.name.as_str()));
         all.extend(title);
-        if any(&|q| q.iter().all(|w| all.contains(w))) {
+        if every_word_in(&all) {
             return Some(Fit::Author);
         }
         let starts = |w: &String| all.iter().any(|x| x.starts_with(w.as_str()));
-        let inside = |q: &[String]| {
-            let q = q.concat();
-            names
-                .iter()
-                .any(|n| split(&fold(n)).collect::<String>().contains(&q))
-        };
-        any(&|q| without(q, is_initial).iter().all(starts) || inside(q)).then_some(Fit::Close)
+        let close = self.readings.iter().any(|r| {
+            let joined = r.exact.concat();
+            r.exact.iter().all(starts)
+                || (!r.loose.is_empty() && r.loose.iter().all(starts))
+                || names
+                    .iter()
+                    .any(|n| split(&fold(n)).collect::<String>().contains(&joined))
+        });
+        close.then_some(Fit::Close)
     }
 }
 
@@ -362,9 +399,20 @@ mod tests {
                 "{query} against {writers:?}"
             );
         }
-        // An initial the book does not give is near, not the same: it could be someone else.
-        let dick = fit("Philip K. Dick", "Ubik", "", &["Philip Dick"]);
-        assert_eq!(dick, Some(Fit::Close));
+        // Initials the book leaves out or spells in full are near, not the same: it could be someone else.
+        for (query, writer) in [
+            ("Philip K. Dick", "Philip Dick"),
+            ("J.R.R. Tolkien", "John Ronald Reuel Tolkien"),
+            ("J.K. Rowling", "Joanne K. Rowling"),
+            ("George R.R. Martin", "George Martin"),
+            // Not the joining words "de" and "et".
+            ("D.E. Stevenson", "Robert Louis Stevenson"),
+            ("E.T. Bell", "Eric Bell"),
+        ] {
+            let got = fit(query, "Ubik", "", &[writer]);
+            assert_eq!(got, Some(Fit::Close), "{query} against {writer}");
+        }
+        assert_eq!(fit("DE Stevenson", "Ubik", "", &["Robert Stevenson"]), None);
     }
 
     #[test]

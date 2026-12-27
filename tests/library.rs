@@ -521,10 +521,11 @@ async fn a_series_that_never_answers_does_not_stop_the_search() {
     )
     .await;
     chapters(&s, 1, ok(&[chapter(1, "Dune", "en", &[])])).await;
-    let stuck = ok(&[]).set_delay(Duration::from_secs(60));
+    // Kavita would answer in the end, long before the client itself gives up.
+    let stuck = ok(&[chapter(2, "Emma", "en", &[])]).set_delay(Duration::from_secs(2));
     chapters(&s, 2, stuck).await;
     let mut chat = Chat::with(&s);
-    chat.kavita = Kavita::new(&s.uri(), Duration::from_millis(200));
+    chat.shelves = Shelves::new(Duration::from_millis(200));
     let out = chat.ask(None, None).await.unwrap();
     assert_eq!(titles(&out), ["Dune"]);
     assert!(out.contains("could not read 1 of their series"), "{out}");
