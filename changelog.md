@@ -1,3 +1,9 @@
+## [1.4.3](https://github.com/dlepaux/kavita-mcp/compare/v1.4.2...v1.4.3) (2026-12-27)
+
+### Bug Fixes
+
+* read initials written without their dots ([#28](https://github.com/dlepaux/kavita-mcp/issues/28)) ([c63a2a6](https://github.com/dlepaux/kavita-mcp/commit/c63a2a625b7025216735c7c9647b2490f0f5846e))
+
 ## [1.4.2](https://github.com/dlepaux/kavita-mcp/compare/v1.4.1...v1.4.2) (2026-12-27)
 
 ### Bug Fixes
