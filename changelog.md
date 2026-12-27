@@ -1,3 +1,9 @@
+## [1.4.2](https://github.com/dlepaux/kavita-mcp/compare/v1.4.1...v1.4.2) (2026-12-27)
+
+### Bug Fixes
+
+* find books by author and by their own title, and list them all ([#26](https://github.com/dlepaux/kavita-mcp/issues/26)) ([69d97b2](https://github.com/dlepaux/kavita-mcp/commit/69d97b210c046775b685b3bde61c3462be6e9d70))
+
 ## [1.4.1](https://github.com/dlepaux/kavita-mcp/compare/v1.4.0...v1.4.1) (2026-12-27)
 
 ### Bug Fixes
