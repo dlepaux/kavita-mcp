@@ -50,6 +50,7 @@ const COUNTERS: [(&str, &str, &[&str]); 8] = [
             "too_large",
             "already_sent",
             "declined",
+            "unanswered",
         ],
     ),
     (
@@ -138,7 +139,7 @@ mod tests {
                 assert!(text.contains(&line), "missing {line}");
             }
         }
-        assert_eq!(COUNTERS.iter().map(|c| c.2.len()).sum::<usize>(), 17);
+        assert_eq!(COUNTERS.iter().map(|c| c.2.len()).sum::<usize>(), 18);
     }
 
     #[test]

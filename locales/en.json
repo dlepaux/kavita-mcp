@@ -19,6 +19,7 @@
   "minutes": "{n} min",
   "hours": "{n} h",
   "not_sent": "Not sent.",
+  "no_answer": "Nothing was confirmed, so nothing was sent. Ask me again when you want it.",
   "sent": "Sent. It will be on your Kindle in a few minutes.",
   "kavita_unreachable": "Kavita isn't answering, try again in a few minutes.",
   "kavita_key_rejected": "Kavita didn't accept my access. {tell}",

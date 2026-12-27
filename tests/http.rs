@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use kavita_mcp::config::{Identity, Language};
 use kavita_mcp::handles::Handles;
-use kavita_mcp::http::{build_router, App};
+use kavita_mcp::http::{build_router, router_with, App};
 use kavita_mcp::kavita::Kavita;
 use kavita_mcp::metrics::Metrics;
 use kavita_mcp::sent::Sent;
@@ -418,4 +418,87 @@ async fn the_instructions_never_mention_a_kindle() {
     client.cancel().await.ok();
     assert!(said.contains("search_library"), "{said}");
     assert!(!said.to_lowercase().contains("kindle"), "{said}");
+}
+
+/// A chat whose person never touches the prompt.
+#[derive(Clone)]
+struct Silent;
+
+impl ClientHandler for Silent {
+    fn get_info(&self) -> ClientConfig {
+        let mut capabilities = ClientCapabilities::default();
+        capabilities.elicitation =
+            Some(ElicitationCapability::new().with_form(FormElicitationCapability::new()));
+        ClientConfig::new(capabilities, Implementation::new("silent-chat", "0"))
+    }
+
+    async fn create_elicitation(
+        &self,
+        _request: ElicitRequestParams,
+        _context: RequestContext<RoleClient>,
+    ) -> Result<ElicitResult, ErrorData> {
+        std::future::pending().await
+    }
+}
+
+/// What Alice is told when nobody touches the prompt, or how the call failed, then whether her session
+/// still answers.
+async fn unanswered(
+    confirmation: Duration,
+    keep_alive: Duration,
+) -> (Result<String, String>, bool) {
+    let s = alices_kavita().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let uri = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let router = router_with(app(&s.uri()), confirmation, keep_alive);
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let transport = StreamableHttpClientTransport::from_config(
+        StreamableHttpClientTransportConfig::with_uri(uri).auth_header(ALICE_TOKEN),
+    );
+    let client = Silent.serve(transport).await.expect("initialize");
+    let find = CallToolRequestParams::new("search_library")
+        .with_arguments(json!({"query": "abysses"}).as_object().unwrap().clone());
+    let found = client.call_tool(find).await.expect("search");
+    let args = json!({"handle": handle_in(&found)});
+    let request = CallToolRequestParams::new("send_to_kindle")
+        .with_arguments(args.as_object().unwrap().clone());
+    let patience = confirmation + Duration::from_millis(750);
+    let reply = match tokio::time::timeout(patience, client.call_tool(request)).await {
+        Ok(Ok(r)) => Ok(text(&r)),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("hung".into()),
+    };
+    assert!(send_bodies(&s).await.is_empty());
+    let alive = tokio::time::timeout(patience, client.list_all_tools()).await;
+    (reply, matches!(alive, Ok(Ok(_))))
+}
+
+/// The call ends by itself, says so, and leaves the session usable.
+#[tokio::test]
+async fn a_confirmation_nobody_answers_ends_the_call_with_a_clear_reply() {
+    let (reply, alive) = unanswered(Duration::from_millis(100), Duration::from_secs(60)).await;
+    let reply = reply.expect("a reply");
+    assert!(reply.contains("Rien n'a été confirmé"), "{reply}");
+    assert!(alive, "the session outlives the unanswered prompt");
+}
+
+/// Why the keep-alive must outlast the confirmation: a session that ends first takes the reply with it.
+#[tokio::test]
+async fn a_session_that_ends_before_its_confirmation_loses_the_reply() {
+    let (reply, _) = unanswered(Duration::from_millis(250), Duration::from_millis(100)).await;
+    assert!(reply.is_err(), "{reply:?}");
+}
+
+/// A chat client reports its own timeout as `cancel`, which is not the person saying no.
+#[tokio::test]
+async fn a_cancelled_prompt_is_not_told_as_a_refusal() {
+    let s = alices_kavita().await;
+    let cancel = Some(ElicitationAction::Cancel);
+    let (sent, _) = search_then_send(&s, ALICE_TOKEN, ALICE_TOKEN, cancel).await;
+    assert!(
+        text(&sent).contains("Rien n'a été confirmé"),
+        "{}",
+        text(&sent)
+    );
+    assert!(send_bodies(&s).await.is_empty());
 }

@@ -51,6 +51,7 @@ fn render(l: Language, admin: Option<&str>) -> Vec<String> {
         m::already_sent(l, odd, odd, Duration::from_secs(7200)),
         m::maybe_sent(l),
         m::not_sent(l),
+        m::no_answer(l),
         m::sent(l),
         m::kavita_fault(l, admin, &KavitaError::Unreachable),
         m::kavita_fault(l, admin, &KavitaError::KeyRejected),
