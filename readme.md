@@ -14,7 +14,7 @@ file for it: English and French today, and [another is one JSON file](#add-a-lan
 | Tool | What it does |
 |------|--------------|
 | `search_library` | Up to 10 books matching a title or series in the caller's libraries, each with a short handle, its library, format and size, and, for a person with a Kindle, whether it can go to it. Read-only. |
-| `send_to_kindle` | Sends one book, named by a handle from the caller's own search, to the caller's Kindle registered in Kavita. It first asks the person to confirm (MCP form elicitation); a client that cannot ask sends nothing. A book sent recently is [not sent twice](#a-book-is-sent-once). |
+| `send_to_kindle` | Sends one book, named by a handle from the caller's own search, to the caller's Kindle registered in Kavita. It first asks the person to confirm (MCP form elicitation); a client that cannot ask sends nothing. A question left unanswered ends after 4 minutes with a reply that says so and nothing sent, so give the client a shorter timeout of its own. A book sent recently is [not sent twice](#a-book-is-sent-once). |
 
 ### A book is sent once
 
@@ -158,7 +158,7 @@ read the first increase.
 | `kavita_mcp_request_failures_total` | `elicitation_unsupported` |
 | `kavita_mcp_auth_failures_total` | `mcp_token` |
 | `kavita_mcp_search_skipped_total` | `library_not_granted` (Kavita and the configuration disagree: worth an alert) |
-| `kavita_mcp_send_skipped_total` | `unknown_handle`, `no_kindle`, `format`, `too_large`, `already_sent`, `declined` (user outcomes) |
+| `kavita_mcp_send_skipped_total` | `unknown_handle`, `no_kindle`, `format`, `too_large`, `already_sent`, `declined`, `unanswered` (user outcomes) |
 | `kavita_mcp_language_skipped_total` | `unsupported_language` (the model named a language with no file in `locales/`, so the person read their own) |
 | `kavita_mcp_sent_total` | `kindle` (a send Kavita accepted; no label names the person) |
 | `kavita_mcp_state_failures_total` | `sent_file` (`KAVITA_MCP_SENT_FILE` was damaged at start-up, or a send was not written to it) |

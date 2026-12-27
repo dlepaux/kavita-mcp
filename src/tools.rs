@@ -158,8 +158,8 @@ pub async fn search_library(
     Ok(lines.join("\n"))
 }
 
-/// The person's answer to the confirmation. A dismissed form is `Declined`; a timeout or a broken
-/// exchange is `NoAnswer`.
+/// The person's answer to the confirmation. `NoAnswer` is a timeout, a broken exchange, or a form closed
+/// without a choice, which is also how a chat client reports its own timeout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
     Accepted,
@@ -342,8 +342,11 @@ where
     );
     match ask(question).await {
         Answer::Accepted if !cancelled() => {}
-        // Declined, no answer in time, or an accept that arrived after the call was abandoned.
-        _ => return skipped(metrics, "declined", messages::not_sent(l)),
+        Answer::Declined => return skipped(metrics, "declined", messages::not_sent(l)),
+        // No answer in time, or an accept that arrived after the call was abandoned.
+        Answer::Accepted | Answer::NoAnswer => {
+            return skipped(metrics, "unanswered", messages::no_answer(l))
+        }
     }
     let claim = match sent.claim(parcel, last, SystemTime::now()) {
         Ok(claim) => claim,

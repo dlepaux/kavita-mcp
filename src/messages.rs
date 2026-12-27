@@ -137,6 +137,11 @@ pub fn not_sent(l: Language) -> String {
     l.text("not_sent").into()
 }
 
+/// The person did not say no: the form went unanswered.
+pub fn no_answer(l: Language) -> String {
+    l.text("no_answer").into()
+}
+
 pub fn sent(l: Language) -> String {
     l.text("sent").into()
 }
@@ -188,6 +193,7 @@ mod tests {
             already_sent(l, "T", "K", Duration::ZERO),
             maybe_sent(l),
             not_sent(l),
+            no_answer(l),
             sent(l),
             kavita_fault(l, admin, &KavitaError::Unreachable),
             kavita_fault(l, admin, &KavitaError::KeyRejected),

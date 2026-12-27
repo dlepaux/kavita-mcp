@@ -571,7 +571,12 @@ fn language_and_again_are_optional_in_the_arguments() {
 
 #[tokio::test]
 async fn a_decline_or_no_answer_sends_nothing() {
-    for answer in [Answer::Declined, Answer::NoAnswer] {
+    let unanswered =
+        "Rien n'a été confirmé, donc rien n'a été envoyé. Redemande-moi quand tu veux.";
+    for (answer, said, kind) in [
+        (Answer::Declined, "Pas envoyé.", "declined"),
+        (Answer::NoAnswer, unanswered, "unanswered"),
+    ] {
         let s = sendable(one_kindle(), true, 200).await;
         let (m, h, me) = (Metrics::new(), Handles::default(), alice());
         let x = handle_for(
@@ -583,12 +588,9 @@ async fn a_decline_or_no_answer_sends_nothing() {
         )
         .await;
         let r = send(&s, &me, x, None, Some(answer), &m, &h).await;
-        assert_eq!(r.out.unwrap(), "Pas envoyé.");
+        assert_eq!(r.out.unwrap(), said);
         assert!(sends(&s).await.is_empty());
-        assert_eq!(
-            counter(&m, "kavita_mcp_send_skipped_total", "declined"),
-            "1"
-        );
+        assert_eq!(counter(&m, "kavita_mcp_send_skipped_total", kind), "1");
         assert_eq!(sent(&m), "0");
     }
 }
@@ -617,7 +619,10 @@ async fn an_accept_after_the_call_was_cancelled_sends_nothing() {
         || true,
     )
     .await;
-    assert_eq!(out.unwrap(), "Pas envoyé.");
+    assert_eq!(
+        out.unwrap(),
+        "Rien n'a été confirmé, donc rien n'a été envoyé. Redemande-moi quand tu veux."
+    );
     assert!(sends(&s).await.is_empty());
 }
 
