@@ -159,6 +159,12 @@ fn split(folded: &str) -> impl Iterator<Item = &str> {
     folded
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
+        // Titles hold either: "Doctor Sleep", "Mr Mercedes".
+        .map(|w| match w {
+            "dr" => "doctor",
+            "mr" => "mister",
+            w => w,
+        })
 }
 
 fn is_initial(word: &str) -> bool {
@@ -436,6 +442,8 @@ mod tests {
             // Not the joining words "de" and "et".
             ("D.E. Stevenson", "Robert Louis Stevenson"),
             ("E.T. Bell", "Eric Bell"),
+            // Beside a word of the title.
+            ("Ubik Philip K. Dick", "Philip Dick"),
             // The same without their dots.
             ("JRR Tolkien", "John Ronald Reuel Tolkien"),
             ("jrr tolkien", "John Ronald Reuel Tolkien"),
@@ -466,6 +474,8 @@ mod tests {
             ("Pride and Prejudice", "Pride &amp; Prejudice"),
             ("Old Mans War", "Old Man&apos;s War"),
             ("And", "And"),
+            ("Dr Sleep", "Doctor Sleep"),
+            ("Doctor Jekyll and Mister Hyde", "Dr. Jekyll and Mr. Hyde"),
             ("Pride AND Prejudice", "Pride &amp; Prejudice"),
         ] {
             assert_eq!(fit(query, title, "", &[]), Some(Fit::Title), "{query}");
