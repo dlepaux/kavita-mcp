@@ -165,6 +165,20 @@ fn is_initial(word: &str) -> bool {
     word.len() == 1 && word.as_bytes()[0].is_ascii_lowercase()
 }
 
+/// The words that are initials written together, "JRR" or "AC", lower case: two or three letters in
+/// capitals, or without a vowel. A query all in capitals says nothing by them.
+fn undotted_initials(text: &str) -> HashSet<String> {
+    let capitals_tell = text.chars().any(char::is_lowercase);
+    split(text)
+        .filter(|w| (2..=3).contains(&w.len()) && w.bytes().all(|b| b.is_ascii_alphabetic()))
+        .filter(|w| {
+            let capitals = w.bytes().all(|b| b.is_ascii_uppercase());
+            (capitals_tell && capitals) || !w.to_ascii_lowercase().contains(VOWELS)
+        })
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
 /// The words in order, initials in a row made one: "J. R. R. Tolkien" and "JRR Tolkien" read the same.
 fn join_initials<'a>(words: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -193,6 +207,14 @@ fn words<'a>(names: impl IntoIterator<Item = &'a str>) -> HashSet<String> {
         out.extend(split(&spelling).map(String::from));
         out.extend(join_initials(split(&spelling)));
     }
+    // Added, not replaced: the "mr" of "M. R. James" is no mister.
+    for (short, long) in [("dr", "doctor"), ("mr", "mister")] {
+        if out.contains(short) {
+            out.insert(long.into());
+        } else if out.contains(long) {
+            out.insert(short.into());
+        }
+    }
     out
 }
 
@@ -208,6 +230,8 @@ pub enum Fit {
     Close,
 }
 
+const VOWELS: [char; 6] = ['a', 'e', 'i', 'o', 'u', 'y'];
+
 /// Words that join two names in a query and that a book may write otherwise, or not at all.
 const JOINING: [&str; 5] = ["and", "by", "de", "et", "par"];
 
@@ -220,22 +244,28 @@ struct Reading {
 }
 
 impl Reading {
-    fn new(text: &str) -> Self {
-        // The first word joins nothing: it is a name, as in "De Gaulle". Dropped before the initials are
-        // joined, or "D. E. Stevenson" would lose its "de" and be anyone called Stevenson.
-        let words: Vec<&str> = split(text)
-            .enumerate()
-            .filter(|(i, w)| *i == 0 || !JOINING.contains(w))
-            .map(|(_, w)| w)
-            .collect();
-        Self {
-            loose: words
-                .iter()
-                .filter(|w| !is_initial(w))
-                .map(|w| (*w).into())
-                .collect(),
-            exact: join_initials(words),
+    /// `initials` are the words of the text that `undotted_initials` found.
+    fn new(text: &str, initials: &HashSet<String>) -> Self {
+        let words: Vec<&str> = split(text).collect();
+        // The first word joins nothing, it is part of a name: "De Gaulle", "By the Sea". Nor do the
+        // initials of "Stevenson, DE", while "AND" is only a loud "and".
+        let joins = |(i, w): (usize, &str)| {
+            i > 0 && JOINING.contains(&w) && !(w.len() == 2 && w != "by" && initials.contains(w))
+        };
+        let mut exact = Vec::new();
+        let mut from = 0;
+        // Initials are joined between the joining words, never across one: "Malcolm X by A. Haley".
+        for end in (0..=words.len()).filter(|&i| i == words.len() || joins((i, words[i]))) {
+            exact.extend(join_initials(words[from..end].iter().copied()));
+            from = end + 1;
         }
+        let loose = words
+            .iter()
+            .enumerate()
+            .filter(|&(i, w)| !joins((i, w)) && !is_initial(w) && !initials.contains(*w))
+            .map(|(_, w)| (*w).into())
+            .collect();
+        Self { exact, loose }
     }
 }
 
@@ -247,7 +277,8 @@ impl Query {
     /// `None` when the text has no word in it, such as "*".
     #[must_use]
     pub fn new(text: &str) -> Option<Self> {
-        let readings = spellings(text).map(|s| Reading::new(&s));
+        let initials = undotted_initials(text);
+        let readings = spellings(text).map(|s| Reading::new(&s, &initials));
         (!readings[0].exact.is_empty()).then_some(Self { readings })
     }
 
@@ -275,7 +306,8 @@ impl Query {
             return Some(Fit::Title);
         }
         let writers = chapter.map_or(&[][..], |c| &c.writers);
-        let mut all = words(writers.iter().map(|p| p.name.as_str()));
+        let people = words(writers.iter().map(|p| p.name.as_str()));
+        let mut all = people.clone();
         all.extend(title);
         if every_word_in(&all) {
             return Some(Fit::Author);
@@ -284,7 +316,8 @@ impl Query {
         let close = self.readings.iter().any(|r| {
             let joined = r.exact.concat();
             r.exact.iter().all(starts)
-                || (!r.loose.is_empty() && r.loose.iter().all(starts))
+                // Only a person has initials to leave out: "The BFG" is not near every "The".
+                || (r.loose.iter().any(|w| people.contains(w)) && r.loose.iter().all(starts))
                 || names
                     .iter()
                     .any(|n| split(&fold(n)).collect::<String>().contains(&joined))
@@ -384,6 +417,7 @@ mod tests {
             ("J. R. R. Tolkien", &["Tolkien, J.R.R."]),
             ("George RR Martin", &["George R. R. Martin"]),
             ("JK Rowling", &["J.K. Rowling"]),
+            ("MR James", &["M. R. James"]),
             ("Philip Dick", &["Philip K. Dick"]),
             ("O'Brien", &["Tim OBrien"]),
             ("OBrien", &["Tim O'Brien"]),
@@ -392,6 +426,9 @@ mod tests {
                 &["Terry Pratchett", "Neil Gaiman"],
             ),
             ("Dune by Frank Herbert", &["Frank Herbert"]),
+            ("Dune BY Frank Herbert", &["Frank Herbert"]),
+            ("Malcolm X by A. Haley", &["Malcolm X", "A. Haley"]),
+            ("Stevenson, DE", &["D.E. Stevenson"]),
         ] {
             assert_eq!(
                 fit(query, "Dune", "", writers),
@@ -408,11 +445,31 @@ mod tests {
             // Not the joining words "de" and "et".
             ("D.E. Stevenson", "Robert Louis Stevenson"),
             ("E.T. Bell", "Eric Bell"),
+            // Beside a word of the title.
+            ("Ubik Philip K. Dick", "Philip Dick"),
+            // The same without their dots.
+            ("JRR Tolkien", "John Ronald Reuel Tolkien"),
+            ("jrr tolkien", "John Ronald Reuel Tolkien"),
+            ("George RR Martin", "George Martin"),
+            ("AC Clarke", "Arthur Charles Clarke"),
+            ("MR James", "Montague Rhodes James"),
+            ("Stevenson, DE", "Robert Louis Stevenson"),
         ] {
             let got = fit(query, "Ubik", "", &[writer]);
             assert_eq!(got, Some(Fit::Close), "{query} against {writer}");
         }
-        assert_eq!(fit("DE Stevenson", "Ubik", "", &["Robert Stevenson"]), None);
+        // Short words that are not initials still count, and initials alone are near nothing.
+        for (query, writer) in [
+            ("De Gaulle", "Yvonne Gaulle"),
+            ("By Gaulle", "Yvonne Gaulle"),
+            ("Ann Leckie", "John Leckie"),
+            ("ANN LECKIE", "John Leckie"),
+            ("J.K.", "Philip Dick"),
+            ("JK", "Philip Dick"),
+        ] {
+            let got = fit(query, "Ubik", "", &[writer]);
+            assert_eq!(got, None, "{query} against {writer}");
+        }
     }
 
     #[test]
@@ -421,6 +478,9 @@ mod tests {
             ("Pride and Prejudice", "Pride &amp; Prejudice"),
             ("Old Mans War", "Old Man&apos;s War"),
             ("And", "And"),
+            ("Dr Sleep", "Doctor Sleep"),
+            ("Doctor Jekyll and Mister Hyde", "Dr. Jekyll and Mr. Hyde"),
+            ("Pride AND Prejudice", "Pride &amp; Prejudice"),
         ] {
             assert_eq!(fit(query, title, "", &[]), Some(Fit::Title), "{query}");
         }
@@ -448,6 +508,17 @@ mod tests {
             assert_eq!(fit(query, title, "", &[]), Some(Fit::Close), "{query}");
         }
         assert!(Fit::Title < Fit::Author && Fit::Author < Fit::Close);
+    }
+
+    #[test]
+    fn a_short_word_in_a_title_does_not_make_the_rest_of_it_enough() {
+        for (query, title) in [
+            ("The BFG", "The Grace of Kings"),
+            ("Dr No", "North and South"),
+            ("Plan B", "Planetfall"),
+        ] {
+            assert_eq!(fit(query, title, "", &["Ken Liu"]), None, "{query}");
+        }
     }
 
     #[test]
