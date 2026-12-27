@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 use crate::kavita::Format;
 
 pub const TTL: Duration = Duration::from_secs(60 * 60);
-pub const PER_PERSON: usize = 50;
+/// Above one person's searches of an hour, listing a whole library included: a handle must not die while
+/// its page is still in the chat.
+pub const PER_PERSON: usize = 5000;
 const LEN: usize = 6;
 
 #[derive(Debug, Clone)]
@@ -135,7 +137,7 @@ mod tests {
     }
 
     #[test]
-    fn the_fifty_first_handle_evicts_the_oldest() {
+    fn a_handle_over_the_cap_evicts_the_oldest() {
         let (h, now) = (Handles::default(), Instant::now());
         let first = h.mint("alice", book(0), now);
         let rest: Vec<_> = (1..=PER_PERSON as u32)

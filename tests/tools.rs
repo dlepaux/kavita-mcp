@@ -6,9 +6,10 @@ use std::time::{Duration, Instant, SystemTime};
 use kavita_mcp::config::{Identity, Language};
 use kavita_mcp::handles::Handles;
 use kavita_mcp::kavita::Kavita;
+use kavita_mcp::library::Shelves;
 use kavita_mcp::metrics::Metrics;
 use kavita_mcp::sent::{Parcel, Sent, Windows};
-use kavita_mcp::tools::{search_library, send_to_kindle, Answer, SendArgs};
+use kavita_mcp::tools::{self, send_to_kindle, Answer, SearchArgs, SendArgs};
 use serde_json::json;
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -43,15 +44,38 @@ fn counter(m: &Metrics, name: &str, kind: &str) -> String {
         .unwrap()
 }
 
+/// One search by someone whose library was never read before.
+async fn search_library(
+    k: &Kavita,
+    m: &Metrics,
+    h: &Handles,
+    me: &Identity,
+    query: &str,
+    language: Option<&str>,
+    limit: u64,
+) -> Result<String, String> {
+    let args = SearchArgs {
+        query: Some(query.into()),
+        page: None,
+        language: language.map(Into::into),
+    };
+    tools::search_library(k, m, h, &Shelves::default(), me, args, limit).await
+}
+
+/// The book lines of a search, without its summary.
+fn books(out: &str) -> Vec<&str> {
+    out.lines().filter(|l| l.starts_with("handle=")).collect()
+}
+
 /// Series 7 in Fiction (one EPUB chapter), series 8 in Comics (one CBZ chapter).
 async fn library() -> MockServer {
     let s = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/api/Search/search"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"series": [
-            {"seriesId": 7, "name": "Le Bleu des abysses", "libraryName": "Fiction"},
-            {"seriesId": 8, "name": "Atlas\u{7}", "libraryName": "Comics"}
-        ]})))
+    Mock::given(method("POST"))
+        .and(path("/api/Series/all-v2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"id": 7, "name": "Le Bleu des abysses", "libraryName": "Fiction"},
+            {"id": 8, "name": "Atlas des abysses\u{7}", "libraryName": "Comics"}
+        ])))
         .mount(&s)
         .await;
     Mock::given(method("GET"))
@@ -89,7 +113,7 @@ async fn search_lists_books_with_handles_and_no_ids() {
     let out = search_library(&k, &m, &h, &me, "abysses", None, LIMIT)
         .await
         .unwrap();
-    let lines: Vec<_> = out.lines().collect();
+    let lines = books(&out);
     assert_eq!(lines.len(), 2, "{out}");
     assert!(
         lines[0].starts_with("handle=") && lines[0].contains("« Le Bleu des abysses »"),
@@ -138,7 +162,8 @@ async fn a_person_without_a_kindle_reads_no_kindle_field() {
         .unwrap();
     assert!(!without.to_lowercase().contains("kindle"), "{without}");
     // The line is the owner's line minus its last field: handles differ, the rest must not.
-    let strip = |out: &str| -> Vec<String> { out.lines().map(|l| l[13..].to_string()).collect() };
+    let strip =
+        |out: &str| -> Vec<String> { books(out).iter().map(|l| l[13..].to_string()).collect() };
     let expected: Vec<String> = strip(&with)
         .iter()
         .map(|l| l.rsplit_once(" | kindle: ").unwrap().0.to_string())
@@ -197,10 +222,10 @@ async fn no_hit_says_so_in_the_persons_language() {
 #[tokio::test]
 async fn a_multi_file_chapter_is_sendable_only_when_every_file_matches() {
     let s = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/api/Search/search"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"series": [
-            {"seriesId": 9, "name": "Split", "libraryName": "Classics"}]})))
+    Mock::given(method("POST"))
+        .and(path("/api/Series/all-v2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"id": 9, "name": "Split", "libraryName": "Classics"}])))
         .mount(&s)
         .await;
     Mock::given(method("GET")).and(path("/api/Search/chapters-by-series"))
@@ -224,7 +249,7 @@ async fn a_multi_file_chapter_is_sendable_only_when_every_file_matches() {
     )
     .await
     .unwrap();
-    let lines: Vec<_> = out.lines().collect();
+    let lines = books(&out);
     assert!(
         lines[0].contains("PDF") && lines[0].contains("2 MB") && lines[0].contains("kindle: yes"),
         "{out}"
@@ -238,8 +263,8 @@ async fn a_multi_file_chapter_is_sendable_only_when_every_file_matches() {
 #[tokio::test]
 async fn a_kavita_fault_during_search_is_counted_and_worded() {
     let s = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/api/Search/search"))
+    Mock::given(method("POST"))
+        .and(path("/api/Series/all-v2"))
         .respond_with(ResponseTemplate::new(401))
         .mount(&s)
         .await;
@@ -269,8 +294,8 @@ async fn a_kavita_fault_during_search_is_counted_and_worded() {
 #[tokio::test]
 async fn a_kavita_5xx_during_search_is_not_worded_as_a_refused_send() {
     let s = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/api/Search/search"))
+    Mock::given(method("POST"))
+        .and(path("/api/Series/all-v2"))
         .respond_with(ResponseTemplate::new(502))
         .mount(&s)
         .await;
@@ -358,7 +383,7 @@ async fn sends(s: &MockServer) -> Vec<serde_json::Value> {
 
 /// Searches as `me`, then returns the handle of the book whose line contains `title`.
 async fn handle_for(k: &Kavita, m: &Metrics, h: &Handles, me: &Identity, title: &str) -> String {
-    let out = search_library(k, m, h, me, "q", None, LIMIT).await.unwrap();
+    let out = search_library(k, m, h, me, "", None, LIMIT).await.unwrap();
     out.lines()
         .find(|l| l.contains(title))
         .map(|l| l[7..13].to_string())
@@ -541,7 +566,7 @@ async fn search_words_what_the_person_reads_in_the_language_they_wrote_in() {
     let out = search_library(&k, &m, &h, &me, "abysses", Some("en"), LIMIT)
         .await
         .unwrap();
-    assert!(out.lines().next().unwrap().contains("2.1 MB"), "{out}");
+    assert!(books(&out)[0].contains("2.1 MB"), "{out}");
     // Nothing in the grant: the sentence the person reads follows the language too.
     let outside = who("alice", Language::parse("fr").unwrap(), &["Classics"]);
     let none = search_library(&k, &m, &h, &outside, "abysses", Some("en"), LIMIT)
@@ -782,7 +807,7 @@ async fn a_cbz_is_refused_before_asking() {
     let r = send(&s, &me, x, None, Some(Answer::Accepted), &m, &h).await;
     assert_eq!(
         r.out.unwrap(),
-        "« Atlas » est un fichier CBZ ; une Kindle ne prend que l'EPUB ou le PDF."
+        "« Atlas des abysses » est un fichier CBZ ; une Kindle ne prend que l'EPUB ou le PDF."
     );
     assert!(r.asked.is_empty() && sends(&s).await.is_empty());
     assert_eq!(counter(&m, "kavita_mcp_send_skipped_total", "format"), "1");

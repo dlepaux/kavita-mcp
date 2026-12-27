@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use kavita_mcp::kavita::{Format, Kavita, KavitaError};
 use serde_json::json;
-use wiremock::matchers::{body_json, method, path, query_param};
+use wiremock::matchers::{body_json, body_partial_json, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 async fn kavita() -> (MockServer, Kavita) {
@@ -17,9 +17,9 @@ async fn kavita() -> (MockServer, Kavita) {
 #[tokio::test]
 async fn every_request_carries_the_key_as_a_header_and_never_in_the_query() {
     let (server, k) = kavita().await;
-    Mock::given(method("GET"))
-        .and(path("/api/Search/search"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"series": []})))
+    Mock::given(method("POST"))
+        .and(path("/api/Series/all-v2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
         .mount(&server)
         .await;
     Mock::given(method("GET"))
@@ -43,7 +43,7 @@ async fn every_request_carries_the_key_as_a_header_and_never_in_the_query() {
         .mount(&server)
         .await;
 
-    k.search("key-a", "abysses").await.unwrap();
+    k.all_series("key-a").await.unwrap();
     k.chapters("key-a", 7).await.unwrap();
     k.devices("key-a").await.unwrap();
     k.email_setup("key-a").await.unwrap();
@@ -65,20 +65,57 @@ async fn every_request_carries_the_key_as_a_header_and_never_in_the_query() {
 }
 
 #[tokio::test]
-async fn search_parses_series_with_their_library() {
+async fn every_series_is_read_in_one_call() {
     let (server, k) = kavita().await;
-    Mock::given(method("GET")).and(path("/api/Search/search"))
-        .and(query_param("queryString", "abysses")).and(query_param("includeChapterAndFiles", "false"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"series": [
-            {"seriesId": 7, "name": "Le Bleu des abysses", "libraryId": 2, "libraryName": "Fiction", "format": 3}
-        ], "chapters": [], "files": []})))
-        .mount(&server).await;
-    let hits = k.search("key-a", "abysses").await.unwrap();
-    assert_eq!(hits.len(), 1);
-    assert_eq!(
-        (hits[0].series_id, hits[0].library_name.as_str()),
-        (7, "Fiction")
-    );
+    let series: Vec<_> = (1..=1500)
+        .map(|id| json!({"id": id, "name": format!("s{id}"), "libraryName": "Fiction"}))
+        .collect();
+    // 0 is Kavita's "all of them"; left out, a later default could cut the list.
+    Mock::given(method("POST"))
+        .and(path("/api/Series/all-v2"))
+        .and(query_param("PageSize", "0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(series))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert_eq!(k.all_series("key-a").await.unwrap().len(), 1500);
+}
+
+#[tokio::test]
+async fn the_persons_own_display_setting_cannot_shorten_the_list() {
+    let (server, k) = kavita().await;
+    Mock::given(method("POST"))
+        .and(path("/api/Series/all-v2"))
+        .and(body_partial_json(json!({
+            "statements": [{"field": 34, "comparison": 0, "value": "false"}], "limitTo": 0
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    k.all_series("key-a").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_null_in_one_book_does_not_fail_the_whole_library() {
+    let (server, k) = kavita().await;
+    Mock::given(method("POST"))
+        .and(path("/api/Series/all-v2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"id": 1, "name": "Dune", "localizedName": null, "libraryName": "Fiction", "wordCount": null}
+        ])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/Search/chapters-by-series"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"id": 10, "titleName": null, "language": null, "writers": null, "files": null}
+        ])))
+        .mount(&server)
+        .await;
+    assert_eq!(k.all_series("key-a").await.unwrap()[0].name, "Dune");
+    let chapters = k.chapters("key-a", 1).await.unwrap();
+    assert_eq!((chapters[0].id, chapters[0].language.as_str()), (10, ""));
 }
 
 #[tokio::test]
