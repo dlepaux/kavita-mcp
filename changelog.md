@@ -1,3 +1,9 @@
+## [1.4.1](https://github.com/dlepaux/kavita-mcp/compare/v1.4.0...v1.4.1) (2026-12-27)
+
+### Bug Fixes
+
+* end an unanswered confirmation with a clear reply, never a hung call ([#25](https://github.com/dlepaux/kavita-mcp/issues/25)) ([aa763a1](https://github.com/dlepaux/kavita-mcp/commit/aa763a11eeb3748cde7122113ae36e8691f45364))
+
 ## [1.4.0](https://github.com/dlepaux/kavita-mcp/compare/v1.3.3...v1.4.0) (2026-12-26)
 
 ### Features
