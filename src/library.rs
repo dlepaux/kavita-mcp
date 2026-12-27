@@ -159,12 +159,6 @@ fn split(folded: &str) -> impl Iterator<Item = &str> {
     folded
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
-        // Titles hold either: "Doctor Sleep", "Mr Mercedes".
-        .map(|w| match w {
-            "dr" => "doctor",
-            "mr" => "mister",
-            w => w,
-        })
 }
 
 fn is_initial(word: &str) -> bool {
@@ -212,6 +206,14 @@ fn words<'a>(names: impl IntoIterator<Item = &'a str>) -> HashSet<String> {
     for spelling in names.into_iter().flat_map(spellings) {
         out.extend(split(&spelling).map(String::from));
         out.extend(join_initials(split(&spelling)));
+    }
+    // Added, not replaced: the "mr" of "M. R. James" is no mister.
+    for (short, long) in [("dr", "doctor"), ("mr", "mister")] {
+        if out.contains(short) {
+            out.insert(long.into());
+        } else if out.contains(long) {
+            out.insert(short.into());
+        }
     }
     out
 }
@@ -415,6 +417,7 @@ mod tests {
             ("J. R. R. Tolkien", &["Tolkien, J.R.R."]),
             ("George RR Martin", &["George R. R. Martin"]),
             ("JK Rowling", &["J.K. Rowling"]),
+            ("MR James", &["M. R. James"]),
             ("Philip Dick", &["Philip K. Dick"]),
             ("O'Brien", &["Tim OBrien"]),
             ("OBrien", &["Tim O'Brien"]),
@@ -449,6 +452,7 @@ mod tests {
             ("jrr tolkien", "John Ronald Reuel Tolkien"),
             ("George RR Martin", "George Martin"),
             ("AC Clarke", "Arthur Charles Clarke"),
+            ("MR James", "Montague Rhodes James"),
             ("Stevenson, DE", "Robert Louis Stevenson"),
         ] {
             let got = fit(query, "Ubik", "", &[writer]);
