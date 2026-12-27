@@ -165,6 +165,20 @@ fn is_initial(word: &str) -> bool {
     word.len() == 1 && word.as_bytes()[0].is_ascii_lowercase()
 }
 
+/// The words that are initials written together, "JRR" or "AC", lower case: two or three letters in
+/// capitals, or without a vowel. A query all in capitals says nothing by them.
+fn undotted_initials(text: &str) -> HashSet<String> {
+    let capitals_tell = text.chars().any(char::is_lowercase);
+    split(text)
+        .filter(|w| (2..=3).contains(&w.len()) && w.bytes().all(|b| b.is_ascii_alphabetic()))
+        .filter(|w| {
+            let capitals = w.bytes().all(|b| b.is_ascii_uppercase());
+            (capitals_tell && capitals) || !w.to_ascii_lowercase().contains(VOWELS)
+        })
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
 /// The words in order, initials in a row made one: "J. R. R. Tolkien" and "JRR Tolkien" read the same.
 fn join_initials<'a>(words: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -208,6 +222,8 @@ pub enum Fit {
     Close,
 }
 
+const VOWELS: [char; 6] = ['a', 'e', 'i', 'o', 'u', 'y'];
+
 /// Words that join two names in a query and that a book may write otherwise, or not at all.
 const JOINING: [&str; 5] = ["and", "by", "de", "et", "par"];
 
@@ -220,22 +236,29 @@ struct Reading {
 }
 
 impl Reading {
-    fn new(text: &str) -> Self {
-        // The first word joins nothing: it is a name, as in "De Gaulle". Dropped before the initials are
-        // joined, or "D. E. Stevenson" would lose its "de" and be anyone called Stevenson.
-        let words: Vec<&str> = split(text)
-            .enumerate()
-            .filter(|(i, w)| *i == 0 || !JOINING.contains(w))
-            .map(|(_, w)| w)
-            .collect();
-        Self {
-            loose: words
-                .iter()
-                .filter(|w| !is_initial(w))
-                .map(|w| (*w).into())
-                .collect(),
-            exact: join_initials(words),
+    /// `initials` are the words of the text that `undotted_initials` found.
+    fn new(text: &str, initials: &HashSet<String>) -> Self {
+        let words: Vec<&str> = split(text).collect();
+        // A first "de" joins nothing, it is a name: "De Gaulle", "D. E. Stevenson" once joined.
+        // Neither does one that is the whole query: "And" is a title too.
+        let all_join = words.iter().all(|w| JOINING.contains(w));
+        let joins = |(i, w): (usize, &str)| {
+            JOINING.contains(&w) && !all_join && !initials.contains(w) && !(i == 0 && w == "de")
+        };
+        let mut exact = Vec::new();
+        let mut from = 0;
+        // Initials are joined between the joining words, never across one: "Malcolm X by A. Haley".
+        for end in (0..=words.len()).filter(|&i| i == words.len() || joins((i, words[i]))) {
+            exact.extend(join_initials(words[from..end].iter().copied()));
+            from = end + 1;
         }
+        let loose = words
+            .iter()
+            .enumerate()
+            .filter(|&(i, w)| !joins((i, w)) && !is_initial(w) && !initials.contains(*w))
+            .map(|(_, w)| (*w).into())
+            .collect();
+        Self { exact, loose }
     }
 }
 
@@ -247,7 +270,8 @@ impl Query {
     /// `None` when the text has no word in it, such as "*".
     #[must_use]
     pub fn new(text: &str) -> Option<Self> {
-        let readings = spellings(text).map(|s| Reading::new(&s));
+        let initials = undotted_initials(text);
+        let readings = spellings(text).map(|s| Reading::new(&s, &initials));
         (!readings[0].exact.is_empty()).then_some(Self { readings })
     }
 
@@ -392,6 +416,9 @@ mod tests {
                 &["Terry Pratchett", "Neil Gaiman"],
             ),
             ("Dune by Frank Herbert", &["Frank Herbert"]),
+            ("by Frank Herbert", &["Frank Herbert"]),
+            ("Malcolm X by A. Haley", &["Malcolm X", "A. Haley"]),
+            ("Stevenson, DE", &["D.E. Stevenson"]),
         ] {
             assert_eq!(
                 fit(query, "Dune", "", writers),
@@ -408,11 +435,27 @@ mod tests {
             // Not the joining words "de" and "et".
             ("D.E. Stevenson", "Robert Louis Stevenson"),
             ("E.T. Bell", "Eric Bell"),
+            // The same without their dots.
+            ("JRR Tolkien", "John Ronald Reuel Tolkien"),
+            ("jrr tolkien", "John Ronald Reuel Tolkien"),
+            ("George RR Martin", "George Martin"),
+            ("AC Clarke", "Arthur Charles Clarke"),
+            ("Stevenson, DE", "Robert Louis Stevenson"),
         ] {
             let got = fit(query, "Ubik", "", &[writer]);
             assert_eq!(got, Some(Fit::Close), "{query} against {writer}");
         }
-        assert_eq!(fit("DE Stevenson", "Ubik", "", &["Robert Stevenson"]), None);
+        // Short words that are not initials still count, and initials alone are near nothing.
+        for (query, writer) in [
+            ("De Gaulle", "Yvonne Gaulle"),
+            ("Ann Leckie", "John Leckie"),
+            ("ANN LECKIE", "John Leckie"),
+            ("J.K.", "Philip Dick"),
+            ("JK", "Philip Dick"),
+        ] {
+            let got = fit(query, "Ubik", "", &[writer]);
+            assert_eq!(got, None, "{query} against {writer}");
+        }
     }
 
     #[test]
