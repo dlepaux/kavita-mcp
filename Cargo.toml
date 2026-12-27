@@ -23,6 +23,10 @@ serde_norway = "0.9"
 sha2 = "0.11"
 subtle = "2"
 hex = "0.4"
+# Both are already in the tree, through axum and url.
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# Strips accents, so "equateur" finds "L’équateur".
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 prometheus = { version = "0.14", default-features = false }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

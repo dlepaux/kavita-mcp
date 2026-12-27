@@ -4,6 +4,7 @@
 //!
 //! `Ok` is text for the model; `Err` is text too, returned as a tool error.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::time::{Instant, SystemTime};
 
@@ -12,7 +13,8 @@ use serde::Deserialize;
 
 use crate::config::{Identity, Language};
 use crate::handles::{Book, Handles};
-use crate::kavita::{Chapter, Format, Kavita, KavitaError, SeriesHit, KINDLE};
+use crate::kavita::{Chapter, Format, Kavita, KavitaError, Series, KINDLE};
+use crate::library::{self, Fit, Query, Shelves};
 use crate::messages::{self, clean};
 use crate::metrics::{
     Metrics, KAVITA_FAILURES, LANGUAGE_SKIPPED, REQUEST_FAILURES, SEARCH_SKIPPED, SEND_SKIPPED,
@@ -23,8 +25,9 @@ use crate::sent::{Claim, Parcel, Refused, Sent};
 const MAX_TITLE: usize = 120;
 const MAX_NAME: usize = 64;
 const MAX_QUERY: usize = 100;
-const TOP_SERIES: usize = 5;
-const MAX_BOOKS: usize = 10;
+/// Long enough for every book of a prolific author on one page.
+const PAGE: usize = 50;
+const MAX_AUTHORS: usize = 4;
 
 /// Counts the fault and words it for the person.
 pub(crate) fn fault(metrics: &Metrics, who: &Identity, e: &KavitaError) -> String {
@@ -57,7 +60,7 @@ fn writing_in(who: &Identity, code: Option<&str>, metrics: &Metrics) -> Identity
 /// One sendable unit per chapter. Several files: one format only if all agree, and their sizes add up,
 /// as Kavita's own send does.
 #[must_use]
-pub fn book_of(series: &SeriesHit, ch: &Chapter) -> Book {
+pub fn book_of(series: &Series, ch: &Chapter) -> Book {
     let first = ch.files.first().map_or(Format::Unknown, |f| f.format);
     let format = if ch.files.iter().all(|f| f.format == first) {
         first
@@ -79,13 +82,38 @@ pub fn book_of(series: &SeriesHit, ch: &Chapter) -> Book {
     }
 }
 
+/// The authors as the book file names them. A few at most: an anthology can name dozens.
+fn authors(ch: &Chapter) -> String {
+    let names: Vec<String> = ch
+        .writers
+        .iter()
+        .map(|w| clean(&w.name, MAX_NAME))
+        .filter(|n| !n.is_empty())
+        .collect();
+    match names.len() {
+        0 => "unknown".into(),
+        n if n > MAX_AUTHORS => format!(
+            "{} and {} more",
+            names[..MAX_AUTHORS].join(", "),
+            n - MAX_AUTHORS
+        ),
+        _ => names.join(", "),
+    }
+}
+
+fn language_of(ch: &Chapter) -> String {
+    library::language(&ch.language).unwrap_or_else(|| "unknown".into())
+}
+
 /// One result line, without its handle. The `kindle` field is only for a person who has one: for
 /// anyone else it reads as an offer to send, and the model makes it (HER-85).
-fn book_line(who: &Identity, series: &str, b: &Book, limit: u64) -> String {
+fn book_line(who: &Identity, series: &Series, ch: &Chapter, b: &Book, limit: u64) -> String {
     let line = format!(
-        "| « {} » | series: {} | library: {} | {} | {}",
+        "| « {} » | series: {} | author: {} | language: {} | library: {} | {} | {}",
         b.title,
-        clean(series, MAX_TITLE),
+        clean(&series.name, MAX_TITLE),
+        authors(ch),
+        language_of(ch),
         b.library,
         b.format.label(),
         messages::size(who.language, b.bytes),
@@ -97,65 +125,150 @@ fn book_line(who: &Identity, series: &str, b: &Book, limit: u64) -> String {
     format!("{line} | kindle: {}", if sendable { "yes" } else { "no" })
 }
 
+#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
+pub struct SearchArgs {
+    /// A title, a series or an author, as the person said it, and nothing else. Leave it out to list
+    /// every book they have.
+    #[serde(default)]
+    pub query: Option<String>,
+    /// Which page of the results, from 1. The answer says when there are more.
+    #[serde(default)]
+    pub page: Option<usize>,
+    /// The ISO 639-1 code of the language the person wrote in, such as "en". It words the results and
+    /// does not filter them.
+    #[serde(default)]
+    pub language: Option<String>,
+}
+
+/// The series in the person's configured libraries. Kavita already scopes its list to the person; the
+/// configured grant is the second check, and a book only becomes sendable by surviving it (a handle is
+/// minted in `search_library`, nowhere else).
+fn granted(
+    metrics: &Metrics,
+    who: &Identity,
+    query: Option<&Query>,
+    all: Vec<Series>,
+) -> Vec<Series> {
+    all.into_iter()
+        .filter(|s| {
+            let ok = who.libraries.contains(&s.library_name);
+            // Counted only when the query names it: every list holds the whole library, so a series
+            // merely being there says nothing new each time.
+            if !ok && query.is_some_and(|q| q.fit(s, None).is_some()) {
+                metrics.inc(SEARCH_SKIPPED, "library_not_granted");
+                tracing::warn!(profile = %who.profile, library = %clean(&s.library_name, MAX_NAME),
+                               "search hit outside the configured grant: Kavita and the configuration disagree");
+            }
+            ok
+        })
+        .collect()
+}
+
+/// The books the query names, best first, else in Kavita's own order; every book when there is no query.
+fn matching<'a>(
+    query: Option<&Query>,
+    series: &'a [Series],
+    contents: &'a library::Contents,
+) -> Vec<(&'a Series, &'a Chapter)> {
+    let books = series
+        .iter()
+        .flat_map(|s| contents.chapters(s.id).iter().map(move |c| (s, c)));
+    let Some(query) = query else {
+        return books.collect();
+    };
+    let mut hits: Vec<_> = books
+        .filter_map(|(s, c)| query.fit(s, Some(c)).map(|fit| (fit, s, c)))
+        .collect();
+    hits.sort_by_key(|(fit, ..)| *fit);
+    if hits.first().is_some_and(|(fit, ..)| *fit != Fit::Inside) {
+        hits.retain(|(fit, ..)| *fit != Fit::Inside);
+    }
+    hits.into_iter().map(|(_, s, c)| (s, c)).collect()
+}
+
+/// How many books, in which languages: the answer to "how many French books do I have", and what tells
+/// the model a page is not the whole list. In English, as text only the model reads.
+fn summary(hits: &[(&Series, &Chapter)], page: usize, pages: usize) -> String {
+    let mut by_language: BTreeMap<String, usize> = BTreeMap::new();
+    for (_, ch) in hits {
+        *by_language.entry(language_of(ch)).or_default() += 1;
+    }
+    let mut counts: Vec<_> = by_language.into_iter().collect();
+    counts.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    let counts: Vec<String> = counts.iter().map(|(l, n)| format!("{l}: {n}")).collect();
+    let more = match page {
+        p if p < pages => format!(" Call again with page: {} for the next ones.", p + 1),
+        _ => String::new(),
+    };
+    format!(
+        "{} found by language ({}). Page {page} of {pages}.{more}",
+        match hits.len() {
+            1 => "1 book".into(),
+            n => format!("{n} books"),
+        },
+        counts.join(", "),
+    )
+}
+
 /// # Errors
 /// A Kavita fault, counted, as the person's sentence.
 pub async fn search_library(
     kavita: &Kavita,
     metrics: &Metrics,
     handles: &Handles,
+    shelves: &Shelves,
     who: &Identity,
-    query: &str,
-    language: Option<&str>,
+    args: SearchArgs,
     limit: u64,
 ) -> Result<String, String> {
-    let who = &writing_in(who, language, metrics);
-    let query = clean(query, MAX_QUERY);
-    let hits = kavita
-        .search(&who.kavita_key, &query)
+    let who = &writing_in(who, args.language.as_deref(), metrics);
+    // Blank is the model leaving the argument empty: no query, so every book.
+    let asked = args.query.map(|q| clean(q.trim(), MAX_QUERY));
+    let asked = asked.filter(|q| !q.is_empty());
+    let query = asked.as_deref().map(Query::new);
+    let all = kavita
+        .all_series(&who.kavita_key)
         .await
         .map_err(|e| fault(metrics, who, &e))?;
-    // Kavita already scopes search to the person's libraries; the configured grant is the second check,
-    // and a book only becomes sendable by surviving it (a handle is minted below, nowhere else).
-    let granted: Vec<SeriesHit> = hits.into_iter().filter(|s| {
-        let ok = who.libraries.iter().any(|l| l == &s.library_name);
-        if !ok {
-            metrics.inc(SEARCH_SKIPPED, "library_not_granted");
-            tracing::warn!(profile = %who.profile, library = %clean(&s.library_name, MAX_NAME),
-                           "search hit outside the configured grant: Kavita and the configuration disagree");
-        }
-        ok
-    }).take(TOP_SERIES).collect();
-
-    let now = Instant::now();
-    let mut lines = Vec::new();
-    'series: for s in &granted {
-        for ch in kavita
-            .chapters(&who.kavita_key, s.series_id)
-            .await
-            .map_err(|e| fault(metrics, who, &e))?
-        {
-            if lines.len() == MAX_BOOKS {
-                break 'series;
-            }
-            let b = book_of(s, &ch);
-            let line = book_line(who, &s.name, &b, limit);
-            lines.push(format!(
-                "handle={} {line}",
-                handles.mint(&who.profile, b, now)
-            ));
-        }
+    let series = granted(metrics, who, query.as_ref(), all);
+    let contents = shelves
+        .read(kavita, who, &series, Instant::now())
+        .await
+        .map_err(|e| fault(metrics, who, &e))?;
+    for e in &contents.unreadable {
+        fault(metrics, who, e);
     }
-    if lines.is_empty() {
+    let incomplete = match contents.unreadable.len() {
+        0 => String::new(),
+        n => format!(
+            "\n\nFor you, not to repeat: Kavita could not read {n} of their series, so books may be \
+             missing here. Say so."
+        ),
+    };
+    let hits = matching(query.as_ref(), &series, &contents);
+    if hits.is_empty() {
         // The model's next step, in the result: Hermes does not pass a server's instructions to the
         // model (HER-64). In English, as text only the model reads.
         return Ok(format!(
-            "{}\n\nFor you, not to repeat: this search reads titles and series. Try fewer words, or a \
-             web search for the exact title if you have one. If it is still not here, they do not have it: offer to \
-             request it if you can.",
-            messages::nothing_found(who.language, &query)
+            "{}\n\nFor you, not to repeat: this search reads titles, series and authors, in every \
+             language. Try fewer words, the author alone, or a web search for the title in the other \
+             languages it is sold in. If it is still not here, they do not have it: offer to request \
+             it if you can.{incomplete}",
+            messages::nothing_found(who.language, asked.as_deref().unwrap_or("*"))
         ));
     }
-    Ok(lines.join("\n"))
+    let pages = hits.len().div_ceil(PAGE);
+    // A page past the end is the last one, and the summary says which that is.
+    let page = args.page.unwrap_or(1).clamp(1, pages);
+    let now = Instant::now();
+    let mut lines = vec![summary(&hits, page, pages)];
+    for (s, ch) in hits.iter().skip((page - 1) * PAGE).take(PAGE) {
+        let b = book_of(s, ch);
+        let line = book_line(who, s, ch, &b, limit);
+        let handle = handles.mint(&who.profile, b, now);
+        lines.push(format!("handle={handle} {line}"));
+    }
+    Ok(lines.join("\n") + &incomplete)
 }
 
 /// The person's answer to the confirmation. `NoAnswer` is a timeout, a broken exchange, or a form closed

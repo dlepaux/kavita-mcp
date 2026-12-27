@@ -13,8 +13,26 @@ file for it: English and French today, and [another is one JSON file](#add-a-lan
 
 | Tool | What it does |
 |------|--------------|
-| `search_library` | Up to 10 books matching a title or series in the caller's libraries, each with a short handle, its library, format and size, and, for a person with a Kindle, whether it can go to it. Read-only. |
+| `search_library` | The books in the caller's libraries matching a title, a series or an author, or [every book](#what-a-search-finds) when no query is given. It says how many match and in which languages, then lists them 50 to a page, each with a short handle, its author, language, library, format and size, and, for a person with a Kindle, whether it can go to it. Read-only. |
 | `send_to_kindle` | Sends one book, named by a handle from the caller's own search, to the caller's Kindle registered in Kavita. It first asks the person to confirm (MCP form elicitation); a client that cannot ask sends nothing. A question left unanswered ends after 4 minutes with a reply that says so and nothing sent, so give the client a shorter timeout of its own. A book sent recently is [not sent twice](#a-book-is-sent-once). |
+
+### What a search finds
+
+A search reads every series the person can see in Kavita, and the title, authors and language of each
+book in it, so a book is found by its own title even when its series is named differently.
+
+- The order of the words, accents, case and apostrophes don't matter, and an author is found whether
+  the book file says "Liu Cixin", "Cixin Liu" or "Liu, Cixin" (which Kavita splits into two people).
+- A language or an author the book file doesn't name reads "unknown". Correct it in Kavita.
+- Nothing is cut silently: the answer gives the total, and which page to ask for next. If Kavita
+  can't read some of the series, the answer says how many.
+
+Kavita gives the books of one series at a time, so a person's first search reads their whole library,
+about 8 seconds for 1,000 books. It is then kept in memory, per person. The list of series is read
+again on every search, so a new or replaced book shows at once. A corrected author or language shows
+within 6 hours, or after a restart.
+
+This needs Kavita 0.9.1.4 or later.
 
 ### A book is sent once
 
@@ -115,8 +133,9 @@ Then point an MCP client that supports form elicitation at `http://<host>:8080/m
   counted in `kavita_mcp_auth_failures_total`.
 - **Each person acts as themselves.** Every Kavita call uses the caller's own key, in the `x-api-key`
   header and never in a URL, so Kavita applies that person's own permissions.
-- **Only the person's libraries.** A search result outside the libraries configured for the caller
-  is dropped (and counted in `kavita_mcp_search_skipped_total`), even when Kavita returns it.
+- **Only the person's libraries.** A series outside the libraries configured for the caller is dropped
+  before its books are read, even when Kavita returns it (and counted in
+  `kavita_mcp_search_skipped_total` when the search names it).
   `send_to_kindle` accepts only a handle minted by the caller's own search in the last 60 minutes;
   a chapter id, a made-up handle or another person's handle is refused before Kavita is called. So
   kavita-mcp sends only books that appeared in that person's search of their configured libraries.

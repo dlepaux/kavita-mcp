@@ -1,6 +1,7 @@
 //! Kavita as the calling person: their key on every request as `x-api-key`, never in a URL, where it
 //! would land in a reverse proxy's access log.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use reqwest::{Method, StatusCode};
@@ -119,18 +120,46 @@ fn platform<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
 
 pub const KINDLE: u8 = 2;
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SeriesHit {
-    pub series_id: u32,
-    pub name: String,
-    pub library_name: String,
+/// A field Kavita may leave out or send as null. The whole library is read at once, so one odd book must
+/// not make every search fail.
+fn or_default<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(
+    d: D,
+) -> Result<T, D::Error> {
+    Ok(Option::deserialize(d)?.unwrap_or_default())
 }
 
-#[derive(Deserialize)]
-struct SearchGroup {
-    #[serde(default)]
-    series: Vec<SeriesHit>,
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Series {
+    pub id: u32,
+    #[serde(default, deserialize_with = "or_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "or_default")]
+    pub original_name: String,
+    #[serde(default, deserialize_with = "or_default")]
+    pub localized_name: String,
+    #[serde(default, deserialize_with = "or_default")]
+    pub library_name: String,
+    #[serde(flatten)]
+    pub stamp: Stamp,
+}
+
+/// What Kavita changes on a series when a book in it is added, removed or replaced.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Stamp {
+    #[serde(default, deserialize_with = "or_default")]
+    last_chapter_added_utc: String,
+    #[serde(default, deserialize_with = "or_default")]
+    pages: i64,
+    #[serde(default, deserialize_with = "or_default")]
+    word_count: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Person {
+    #[serde(default, deserialize_with = "or_default")]
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -144,11 +173,16 @@ pub struct FileInfo {
 #[serde(rename_all = "camelCase")]
 pub struct Chapter {
     pub id: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub title_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub range: String,
-    #[serde(default)]
+    /// As the book file says it: usually a BCP 47 code, sometimes empty or not a code at all.
+    #[serde(default, deserialize_with = "or_default")]
+    pub language: String,
+    #[serde(default, deserialize_with = "or_default")]
+    pub writers: Vec<Person>,
+    #[serde(default, deserialize_with = "or_default")]
     pub files: Vec<FileInfo>,
 }
 
@@ -159,6 +193,15 @@ pub struct Device {
     pub name: String,
     #[serde(deserialize_with = "platform")]
     pub platform: u8,
+}
+
+const SERIES_PER_PAGE: usize = 1000;
+/// Bounds the paging loop, far above any real library.
+const MAX_SERIES_PAGES: usize = 200;
+
+fn decode<T: DeserializeOwned>(path: &str, text: &str) -> Result<T, KavitaError> {
+    serde_json::from_str(text)
+        .map_err(|e| KavitaError::Refused(format!("{path}: undecodable body: {e}")))
 }
 
 pub struct Kavita {
@@ -224,21 +267,46 @@ impl Kavita {
         query: &[(&str, String)],
     ) -> Result<T, KavitaError> {
         let text = self.call(key, Method::GET, path, query, None).await?;
-        serde_json::from_str(&text)
-            .map_err(|e| KavitaError::Refused(format!("{path}: undecodable body: {e}")))
+        decode(path, &text)
     }
 
+    /// Every series the person can see, by name. Kavita's own search is not used: it reads neither
+    /// authors nor the titles of the books in a series, and stops at 15 results without saying so.
+    ///
     /// # Errors
     /// See [`KavitaError`].
-    pub async fn search(&self, key: &str, query: &str) -> Result<Vec<SeriesHit>, KavitaError> {
-        let q = [
-            ("queryString", query.to_string()),
-            ("includeChapterAndFiles", "false".to_string()),
-        ];
-        Ok(self
-            .get::<SearchGroup>(key, "/api/Search/search", &q)
-            .await?
-            .series)
+    pub async fn all_series(&self, key: &str) -> Result<Vec<Series>, KavitaError> {
+        let path = "/api/Series/all-v2";
+        let filter = json!({
+            "id": 0,
+            "name": "",
+            // CollapseSeriesRelationships (34) is off: that display setting of the person's own account
+            // would leave sequels and spin-offs out of the list.
+            "statements": [{"field": 34, "comparison": 0, "value": "false"}],
+            "combination": 1,
+            "sortOptions": {"sortField": 1, "isAscending": true},
+            "limitTo": 0
+        });
+        let (mut all, mut seen) = (Vec::new(), HashSet::new());
+        for page in 1..=MAX_SERIES_PAGES {
+            let query = [
+                ("PageNumber", page.to_string()),
+                ("PageSize", SERIES_PER_PAGE.to_string()),
+            ];
+            let text = self
+                .call(key, Method::POST, path, &query, Some(filter.clone()))
+                .await?;
+            let before = all.len();
+            let read: Vec<Series> = decode(path, &text)?;
+            all.extend(read.into_iter().filter(|s| seen.insert(s.id)));
+            // Not "a short page": Kavita may cap the page below the size asked for.
+            if all.len() == before {
+                return Ok(all);
+            }
+        }
+        Err(KavitaError::Refused(format!(
+            "{path}: still more series after {MAX_SERIES_PAGES} pages"
+        )))
     }
 
     /// # Errors

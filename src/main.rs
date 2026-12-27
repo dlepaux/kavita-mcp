@@ -7,6 +7,7 @@ use kavita_mcp::config::Config;
 use kavita_mcp::handles::Handles;
 use kavita_mcp::http::{build_router, App};
 use kavita_mcp::kavita::Kavita;
+use kavita_mcp::library::Shelves;
 use kavita_mcp::metrics::Metrics;
 use kavita_mcp::sent::Sent;
 use tracing_subscriber::EnvFilter;
@@ -43,6 +44,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         kavita: Kavita::new(&config.kavita_url, KAVITA_TIMEOUT),
         metrics,
         handles: Handles::default(),
+        shelves: Shelves::default(),
         sent,
         send_size_limit: config.send_size_limit,
         identities: config.identities,

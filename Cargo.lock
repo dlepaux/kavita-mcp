@@ -902,7 +902,9 @@ name = "kavita-mcp"
 version = "1.4.1"
 dependencies = [
  "axum",
+ "futures-util",
  "hex",
+ "icu_normalizer",
  "prometheus",
  "reqwest",
  "rmcp",

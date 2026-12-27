@@ -8,6 +8,7 @@ use kavita_mcp::config::{Identity, Language};
 use kavita_mcp::handles::Handles;
 use kavita_mcp::http::{build_router, router_with, App};
 use kavita_mcp::kavita::Kavita;
+use kavita_mcp::library::Shelves;
 use kavita_mcp::metrics::Metrics;
 use kavita_mcp::sent::Sent;
 use rmcp::model::{
@@ -43,6 +44,7 @@ fn app(kavita_url: &str) -> Arc<App> {
         kavita: Kavita::new(kavita_url, Duration::from_secs(5)),
         metrics: Metrics::new(),
         handles: Handles::default(),
+        shelves: Shelves::default(),
         sent: Sent::default(),
         identities: vec![
             person("alice", ALICE_TOKEN, Language::parse("fr").unwrap()),
@@ -168,10 +170,10 @@ fn text(result: &rmcp::model::CallToolResult) -> String {
 /// Alice's Kavita: one EPUB in Fiction, one Kindle, email on.
 async fn alices_kavita() -> MockServer {
     let s = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/api/Search/search"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"series": [
-            {"seriesId": 7, "name": "Le Bleu des abysses", "libraryName": "Fiction"}]})))
+    Mock::given(method("POST"))
+        .and(path("/api/Series/all-v2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"id": 7, "name": "Le Bleu des abysses", "libraryName": "Fiction"}])))
         .mount(&s)
         .await;
     Mock::given(method("GET"))
@@ -376,9 +378,11 @@ async fn the_tools_are_listed_with_their_hints() {
         search.annotations.as_ref().and_then(|a| a.read_only_hint),
         Some(true)
     );
-    // Kavita's series search ignores people: the schema must not promise an author search.
+    // A model that reads no "author" here never searches by one, and says the books are not there.
     let query = search.input_schema["properties"]["query"]["description"].to_string();
-    assert!(!query.contains("author"), "{query}");
+    assert!(query.contains("author"), "{query}");
+    // Nothing is required: with no argument at all, every book is listed.
+    assert!(search.input_schema.get("required").is_none());
     let send = tools.iter().find(|t| t.name == "send_to_kindle").unwrap();
     assert_ne!(
         send.annotations.as_ref().and_then(|a| a.read_only_hint),

@@ -2,6 +2,7 @@ pub mod config;
 pub mod handles;
 pub mod http;
 pub mod kavita;
+pub mod library;
 pub mod locale;
 pub mod messages;
 pub mod metrics;
