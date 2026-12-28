@@ -1,3 +1,5 @@
+## [1.4.4](https://github.com/dlepaux/kavita-mcp/compare/v1.4.3...v1.4.4) (2026-12-28)
+
 ## [1.4.3](https://github.com/dlepaux/kavita-mcp/compare/v1.4.2...v1.4.3) (2026-12-27)
 
 ### Bug Fixes
