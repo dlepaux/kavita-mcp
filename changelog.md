@@ -1,3 +1,9 @@
+## [1.5.0](https://github.com/dlepaux/kavita-mcp/compare/v1.4.4...v1.5.0) (2026-12-28)
+
+### Features
+
+* **metrics:** count what each tool call came to (HER-124) ([23ef4d6](https://github.com/dlepaux/kavita-mcp/commit/23ef4d67a248693627141d7db41a9c22c19cf9aa))
+
 ## [1.4.4](https://github.com/dlepaux/kavita-mcp/compare/v1.4.3...v1.4.4) (2026-12-28)
 
 ## [1.4.3](https://github.com/dlepaux/kavita-mcp/compare/v1.4.2...v1.4.3) (2026-12-27)
