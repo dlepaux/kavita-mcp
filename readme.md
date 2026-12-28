@@ -172,7 +172,7 @@ There is no fallback to English: a translation the test accepts is complete. An 
 
 ## Metrics
 
-Every counter carries a `kind` label, and every kind exists at zero from start-up, so an alert can
+These counters carry a `kind` label, and every kind exists at zero from start-up, so an alert can
 read the first increase.
 
 | Counter | Kinds |
@@ -185,6 +185,22 @@ read the first increase.
 | `kavita_mcp_language_skipped_total` | `unsupported_language` (the model named a language with no file in `locales/`, so the person read their own) |
 | `kavita_mcp_sent_total` | `kindle` (a send Kavita accepted; no label names the person) |
 | `kavita_mcp_state_failures_total` | `sent_file` (`KAVITA_MCP_SENT_FILE` was damaged at start-up, or a send was not written to it) |
+
+Every answered tool call is counted too, by `tool`, also from zero:
+
+| Series | What |
+|--------|------|
+| `kavita_mcp_tool_calls_total` | calls, by `outcome` |
+| `kavita_mcp_tool_duration_seconds` | histogram of the time taken, without the wait for the person's confirmation |
+| `kavita_mcp_tool_answer_bytes` | histogram of the size of the answer's text |
+
+| Tool | Outcomes |
+|------|----------|
+| `search_library` | `found`, `found_more`, `close`, `not_found`, `incomplete`, `failed` |
+| `send_to_kindle` | `sent`, `declined`, `unanswered`, `already_sent`, `no_kindle`, `unknown_handle`, `which_kindle`, `format`, `too_large`, `cannot_ask`, `maybe_sent`, `failed` |
+
+`failed` is a backend that failed, which the counters above split by cause. No label names a person or
+a title.
 
 ## Development
 

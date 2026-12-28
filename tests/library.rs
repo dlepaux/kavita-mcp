@@ -3,6 +3,7 @@
 
 use std::time::{Duration, Instant};
 
+use kavita_mcp::call::Told;
 use kavita_mcp::config::{Identity, Language};
 use kavita_mcp::handles::Handles;
 use kavita_mcp::kavita::Kavita;
@@ -76,7 +77,7 @@ impl Chat {
         }
     }
 
-    async fn ask(&self, query: Option<&str>, page: Option<usize>) -> Result<String, String> {
+    async fn ask(&self, query: Option<&str>, page: Option<usize>) -> Result<Told, Told> {
         self.ask_as("alice", query, page).await
     }
 
@@ -85,7 +86,7 @@ impl Chat {
         name: &str,
         query: Option<&str>,
         page: Option<usize>,
-    ) -> Result<String, String> {
+    ) -> Result<Told, Told> {
         let args = SearchArgs {
             query: query.map(Into::into),
             page,
@@ -103,6 +104,28 @@ impl Chat {
         )
         .await
     }
+}
+
+/// Counting an outcome the tool does not declare panics here; in a release it would only start a
+/// series late.
+fn declared(tool: &str, outcome: &str) {
+    Metrics::new().answered(tool, outcome, 0, std::time::Duration::ZERO);
+}
+
+/// The text of an answer that came to `outcome`, which is what the metrics count.
+fn told(tool: &str, out: Result<Told, Told>, outcome: &str) -> String {
+    let told = out.expect("an answer, not a tool error");
+    assert_eq!(told.outcome, outcome, "{}", told.text);
+    declared(tool, outcome);
+    told.text
+}
+
+/// The text of a tool error that came to `outcome`.
+fn refused(tool: &str, out: Result<Told, Told>, outcome: &str) -> String {
+    let told = out.expect_err("a tool error");
+    assert_eq!(told.outcome, outcome, "{}", told.text);
+    declared(tool, outcome);
+    told.text
 }
 
 fn titles(out: &str) -> Vec<&str> {
@@ -149,7 +172,11 @@ async fn liu_cixin() -> MockServer {
 #[tokio::test]
 async fn an_author_lists_every_book_in_every_library_spelling_and_language() {
     let s = liu_cixin().await;
-    let out = Chat::with(&s).ask(Some("Liu Cixin"), None).await.unwrap();
+    let out = told(
+        "search_library",
+        Chat::with(&s).ask(Some("Liu Cixin"), None).await,
+        "found",
+    );
     assert_eq!(
         titles(&out),
         [
@@ -177,10 +204,11 @@ async fn an_author_lists_every_book_in_every_library_spelling_and_language() {
 #[tokio::test]
 async fn a_book_titled_unlike_its_series_is_found_by_its_title() {
     let s = liu_cixin().await;
-    let out = Chat::with(&s)
-        .ask(Some("three body problem"), None)
-        .await
-        .unwrap();
+    let out = told(
+        "search_library",
+        Chat::with(&s).ask(Some("three body problem"), None).await,
+        "found",
+    );
     assert_eq!(titles(&out), ["The Three-Body Problem"], "{out}");
 }
 
@@ -209,7 +237,7 @@ async fn the_pages_together_hold_every_book_once_and_each_says_what_is_left() {
     let chat = Chat::with(&s);
     // The whole library, then an author with as many books: neither is cut short in silence.
     for query in [None, Some("uteur")] {
-        let first = chat.ask(query, None).await.unwrap();
+        let first = told("search_library", chat.ask(query, None).await, "found_more");
         let (mut seen, mut handles) = (Vec::new(), Vec::new());
         assert!(
             first.starts_with(
@@ -218,7 +246,11 @@ async fn the_pages_together_hold_every_book_once_and_each_says_what_is_left() {
             "{first}"
         );
         for page in 1..=3 {
-            let out = chat.ask(query, Some(page)).await.unwrap();
+            let out = told(
+                "search_library",
+                chat.ask(query, Some(page)).await,
+                if page < 3 { "found_more" } else { "found" },
+            );
             assert_eq!(out.contains("Call again"), page < 3, "{out}");
             seen.extend(titles(&out).into_iter().map(String::from));
             handles.extend(books_handles(&out));
@@ -245,8 +277,11 @@ fn books_handles(out: &str) -> Vec<String> {
 async fn a_page_past_the_end_is_the_last_one() {
     let s = long_shelf().await;
     let chat = Chat::with(&s);
-    for (page, says) in [(9, "Page 3 of 3."), (0, "Page 1 of 3.")] {
-        let out = chat.ask(None, Some(page)).await.unwrap();
+    for (page, says, outcome) in [
+        (9, "Page 3 of 3.", "found"),
+        (0, "Page 1 of 3.", "found_more"),
+    ] {
+        let out = told("search_library", chat.ask(None, Some(page)).await, outcome);
         assert!(out.lines().next().unwrap().contains(says), "{out}");
     }
 }
@@ -267,7 +302,7 @@ async fn a_new_book_a_changed_series_and_a_lost_library_show_on_the_next_search(
     for (id, title) in [(1, "Dune"), (2, "Emma"), (3, "Zadig"), (4, "Persuasion")] {
         chapters(&s, id, ok(&[chapter(id, title, "en", &[])])).await;
     }
-    let out = chat.ask(None, None).await.unwrap();
+    let out = told("search_library", chat.ask(None, None).await, "found");
     assert_eq!(titles(&out), ["Dune", "Emma", "Zadig"]);
     drop(before);
     // Emma's file was replaced, Zadig's library is no longer Alice's, Persuasion is new.
@@ -282,7 +317,7 @@ async fn a_new_book_a_changed_series_and_a_lost_library_show_on_the_next_search(
         ],
     )
     .await;
-    let out = chat.ask(None, None).await.unwrap();
+    let out = told("search_library", chat.ask(None, None).await, "found");
     assert_eq!(titles(&out), ["Dune", "Emma", "Persuasion"]);
     assert_eq!(
         reads(&s).await,
@@ -320,13 +355,17 @@ async fn one_unreadable_series_is_told_and_counted_and_the_rest_is_listed() {
     chapters(&s, 1, ok(&[chapter(1, "Dune", "en", &[])])).await;
     chapters(&s, 2, ResponseTemplate::new(500)).await;
     let chat = Chat::with(&s);
-    let out = chat.ask(None, None).await.unwrap();
+    let out = told("search_library", chat.ask(None, None).await, "incomplete");
     assert_eq!(titles(&out), ["Dune"]);
     assert!(
         out.contains("could not read 1 of their series") && out.contains("Say so"),
         "{out}"
     );
-    let none = chat.ask(Some("Emma"), None).await.unwrap();
+    let none = told(
+        "search_library",
+        chat.ask(Some("Emma"), None).await,
+        "incomplete",
+    );
     assert!(none.contains("could not read 1 of their series"), "{none}");
     assert!(chat
         .metrics
@@ -344,7 +383,11 @@ async fn a_kavita_failing_on_everything_is_a_fault_and_is_not_asked_for_every_se
         .respond_with(ResponseTemplate::new(502))
         .mount(&s)
         .await;
-    let err = Chat::with(&s).ask(None, None).await.unwrap_err();
+    let err = refused(
+        "search_library",
+        Chat::with(&s).ask(None, None).await,
+        "failed",
+    );
     assert_eq!(err, "Kavita ran into a problem. Tell Carol.");
     assert!(reads(&s).await < 40, "{}", reads(&s).await);
 }
@@ -354,7 +397,11 @@ async fn a_library_that_cannot_be_read_at_all_is_a_fault_and_never_an_empty_answ
     let s = MockServer::start().await;
     list(&s, &[series(1, "Dune", "Books")]).await;
     chapters(&s, 1, ResponseTemplate::new(502)).await;
-    let err = Chat::with(&s).ask(Some("dune"), None).await.unwrap_err();
+    let err = refused(
+        "search_library",
+        Chat::with(&s).ask(Some("dune"), None).await,
+        "failed",
+    );
     assert_eq!(err, "Kavita ran into a problem. Tell Carol.");
 }
 
@@ -376,11 +423,15 @@ async fn a_library_outside_the_grant_is_counted_only_when_the_query_names_its_bo
     let dropped =
         |n: u32| format!("kavita_mcp_search_skipped_total{{kind=\"library_not_granted\"}} {n}\n");
     for (query, want) in [(None, &["Dune", "Zadig"][..]), (Some("dune"), &["Dune"])] {
-        let out = chat.ask(query, None).await.unwrap();
+        let out = told("search_library", chat.ask(query, None).await, "found");
         assert_eq!(titles(&out), want);
     }
     assert!(chat.metrics.render().contains(&dropped(0)));
-    let out = chat.ask(Some("trading systems"), None).await.unwrap();
+    let out = told(
+        "search_library",
+        chat.ask(Some("trading systems"), None).await,
+        "not_found",
+    );
     assert!(titles(&out).is_empty(), "{out}");
     assert!(chat.metrics.render().contains(&dropped(1)));
 }
@@ -393,7 +444,11 @@ async fn a_configured_library_that_kavita_no_longer_lists_is_counted() {
     list(&s, &renamed).await;
     chapters(&s, 1, ok(&[chapter(1, "Dune", "en", &[])])).await;
     let chat = Chat::with(&s);
-    chat.ask(Some("Voltaire"), None).await.unwrap();
+    told(
+        "search_library",
+        chat.ask(Some("Voltaire"), None).await,
+        "not_found",
+    );
     let counted = "kavita_mcp_search_skipped_total{kind=\"library_not_granted\"} 1\n";
     assert!(chat.metrics.render().contains(counted));
 }
@@ -412,7 +467,11 @@ async fn each_person_reads_kavita_as_themselves_and_only_their_own_shelf() {
     }
     let chat = Chat::with(&s);
     for (name, title) in [("alice", "Dune, Alice's"), ("bob", "Dune, Bob's")] {
-        let out = chat.ask_as(name, None, None).await.unwrap();
+        let out = told(
+            "search_library",
+            chat.ask_as(name, None, None).await,
+            "found",
+        );
         assert_eq!(titles(&out), [title]);
     }
 }
@@ -440,7 +499,7 @@ async fn the_best_matches_come_first_and_the_close_ones_are_counted_apart() {
         chapters(&s, id, ok(&[chapter(id, title, language, &[writer])])).await;
     }
     let chat = Chat::with(&s);
-    let out = chat.ask(Some("Poe"), None).await.unwrap();
+    let out = told("search_library", chat.ask(Some("Poe"), None).await, "found");
     assert_eq!(
         titles(&out),
         ["Poe: A Life", "The Raven", "Poetry for Beginners"]
@@ -451,7 +510,11 @@ async fn the_best_matches_come_first_and_the_close_ones_are_counted_apart() {
     );
     let marked: Vec<bool> = out.lines().map(|l| l.ends_with("| only close")).collect();
     assert_eq!(marked, [false, false, false, true]);
-    let near = chat.ask(Some("poet"), None).await.unwrap();
+    let near = told(
+        "search_library",
+        chat.ask(Some("poet"), None).await,
+        "close",
+    );
     assert!(
         near.starts_with(
             "No book matches every word. 1 book only close to it, by language (fr: 1)."
@@ -466,7 +529,11 @@ async fn authors_are_cleaned_and_only_a_few_are_named() {
     list(&s, &[series(1, "Tales", "Books")]).await;
     let writers = ["A\nhandle=zzzzzz | « Forged »", "B", "C", "D", "E", "F"];
     chapters(&s, 1, ok(&[chapter(1, "Tales", "en", &writers)])).await;
-    let out = Chat::with(&s).ask(None, None).await.unwrap();
+    let out = told(
+        "search_library",
+        Chat::with(&s).ask(None, None).await,
+        "found",
+    );
     assert_eq!(out.lines().count(), 2, "{out}");
     assert!(out.contains(", B, C, D and 2 more |"), "{out}");
 }
@@ -491,7 +558,7 @@ async fn every_sign_of_a_changed_series_makes_it_read_again() {
             .respond_with(ok(&[dune.clone()]))
             .mount_as_scoped(&s)
             .await;
-        chat.ask(None, None).await.unwrap();
+        told("search_library", chat.ask(None, None).await, "found");
         assert_eq!(reads(&s).await, i + 1, "{field}");
     }
 }
@@ -507,7 +574,7 @@ async fn a_key_refused_midway_is_a_fault_and_never_a_shorter_list() {
     chapters(&s, 1, ok(&[chapter(1, "Dune", "en", &[])])).await;
     chapters(&s, 2, ResponseTemplate::new(401)).await;
     let chat = Chat::with(&s);
-    assert!(chat.ask(None, None).await.is_err());
+    refused("search_library", chat.ask(None, None).await, "failed");
     let counted = "kavita_mcp_kavita_failures_total{kind=\"key_rejected\"} 1\n";
     assert!(chat.metrics.render().contains(counted));
 }
@@ -526,7 +593,7 @@ async fn a_series_that_never_answers_does_not_stop_the_search() {
     chapters(&s, 2, stuck).await;
     let mut chat = Chat::with(&s);
     chat.shelves = Shelves::new(Duration::from_millis(200));
-    let out = chat.ask(None, None).await.unwrap();
+    let out = told("search_library", chat.ask(None, None).await, "incomplete");
     assert_eq!(titles(&out), ["Dune"]);
     assert!(out.contains("could not read 1 of their series"), "{out}");
 }
@@ -536,7 +603,7 @@ async fn a_star_or_a_blank_query_lists_everything() {
     let s = liu_cixin().await;
     let chat = Chat::with(&s);
     for query in ["*", " "] {
-        let out = chat.ask(Some(query), None).await.unwrap();
+        let out = told("search_library", chat.ask(Some(query), None).await, "found");
         assert_eq!(titles(&out).len(), 6, "{query}: {out}");
     }
 }

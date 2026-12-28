@@ -11,8 +11,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, ContentBlock, ElicitRequestParams, ElicitationAction, ElicitationSchema,
-    ErrorData, Implementation, ServerCapabilities, ServerConfig,
+    CallToolResult, ElicitRequestParams, ElicitationAction, ElicitationSchema, ErrorData,
+    Implementation, ServerCapabilities, ServerConfig,
 };
 use rmcp::service::{ElicitationMode, RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::{
@@ -22,6 +22,7 @@ use rmcp::{tool, tool_handler, tool_router, ServerHandler};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+use crate::call::Call;
 use crate::config::Identity;
 use crate::handles::Handles;
 use crate::kavita::Kavita;
@@ -134,13 +135,6 @@ fn caller(ctx: &RequestContext<RoleServer>) -> Result<Identity, ErrorData> {
         .ok_or_else(|| ErrorData::internal_error("no authenticated caller", None))
 }
 
-fn to_result(out: Result<String, String>) -> CallToolResult {
-    match out {
-        Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
-        Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
-    }
-}
-
 #[tool_router]
 impl KavitaMcp {
     #[tool(
@@ -159,19 +153,19 @@ impl KavitaMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let who = caller(&ctx)?;
+        let call = Call::start("search_library");
         let a = &self.app;
-        Ok(to_result(
-            tools::search_library(
-                &a.kavita,
-                &a.metrics,
-                &a.handles,
-                &a.shelves,
-                &who,
-                args,
-                a.send_size_limit,
-            )
-            .await,
-        ))
+        let out = tools::search_library(
+            &a.kavita,
+            &a.metrics,
+            &a.handles,
+            &a.shelves,
+            &who,
+            args,
+            a.send_size_limit,
+        )
+        .await;
+        Ok(call.done(&a.metrics, out))
     }
 
     #[tool(
@@ -189,11 +183,13 @@ impl KavitaMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let who = caller(&ctx)?;
+        let call = Call::start("send_to_kindle");
         let peer = ctx.peer.clone();
         let can_ask = peer
             .supported_elicitation_modes()
             .contains(&ElicitationMode::Form);
         // Issued here, inside the handler task, as rmcp requires (SEP-2260); no spawn.
+        let call_ref = &call;
         let ask = |message: String| async move {
             let params = ElicitRequestParams::FormElicitationParams {
                 meta: None,
@@ -202,10 +198,8 @@ impl KavitaMcp {
                     .build()
                     .expect("an empty object schema is valid"),
             };
-            match peer
-                .create_elicitation_with_timeout(params, Some(self.confirmation))
-                .await
-            {
+            let answer = peer.create_elicitation_with_timeout(params, Some(self.confirmation));
+            match call_ref.asking(answer).await {
                 Ok(r) if r.action == ElicitationAction::Accept => Answer::Accepted,
                 Ok(r) if r.action == ElicitationAction::Decline => Answer::Declined,
                 Ok(_) => Answer::NoAnswer,
@@ -217,21 +211,20 @@ impl KavitaMcp {
         };
         let ct = ctx.ct.clone();
         let a = &self.app;
-        Ok(to_result(
-            tools::send_to_kindle(
-                &a.kavita,
-                &a.metrics,
-                &a.handles,
-                &a.sent,
-                &who,
-                args,
-                a.send_size_limit,
-                can_ask,
-                ask,
-                || ct.is_cancelled(),
-            )
-            .await,
-        ))
+        let out = tools::send_to_kindle(
+            &a.kavita,
+            &a.metrics,
+            &a.handles,
+            &a.sent,
+            &who,
+            args,
+            a.send_size_limit,
+            can_ask,
+            ask,
+            || ct.is_cancelled(),
+        )
+        .await;
+        Ok(call.done(&a.metrics, out))
     }
 }
 

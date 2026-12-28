@@ -2,7 +2,8 @@
 //! identity. The rmcp layer (`http.rs`) only extracts the identity and the elicitation; the
 //! confirmation is passed in as `ask`, so every path that must send nothing is testable without a client.
 //!
-//! `Ok` is text for the model; `Err` is text too, returned as a tool error.
+//! `Ok` is text for the model; `Err` is text too, returned as a tool error. Both say what the call
+//! came to, for the metrics.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -11,6 +12,7 @@ use std::time::{Instant, SystemTime};
 use rmcp::schemars;
 use serde::Deserialize;
 
+use crate::call::Told;
 use crate::config::{Identity, Language};
 use crate::handles::{Book, Handles};
 use crate::kavita::{Chapter, Format, Kavita, KavitaError, Series, KINDLE};
@@ -30,10 +32,14 @@ const PAGE: usize = 50;
 const MAX_AUTHORS: usize = 4;
 
 /// Counts the fault and words it for the person.
-pub(crate) fn fault(metrics: &Metrics, who: &Identity, e: &KavitaError) -> String {
+fn fault(metrics: &Metrics, who: &Identity, e: &KavitaError) -> String {
     metrics.inc(KAVITA_FAILURES, e.kind());
     tracing::warn!(profile = %who.profile, kind = e.kind(), detail = ?e, "Kavita call failed");
     messages::kavita_fault(who.language, who.admin.as_deref(), e)
+}
+
+fn failed(metrics: &Metrics, who: &Identity, e: &KavitaError) -> Told {
+    Told::new("failed", fault(metrics, who, e))
 }
 
 /// The caller as they wrote this message: in the language the model names when this build has a
@@ -259,7 +265,7 @@ pub async fn search_library(
     who: &Identity,
     args: SearchArgs,
     limit: u64,
-) -> Result<String, String> {
+) -> Result<Told, Told> {
     let who = &writing_in(who, args.language.as_deref(), metrics);
     let asked = clean(args.query.as_deref().unwrap_or("*").trim(), MAX_QUERY);
     // Blank, or a "*", is the model naming nothing: every book.
@@ -267,12 +273,12 @@ pub async fn search_library(
     let all = kavita
         .all_series(&who.kavita_key)
         .await
-        .map_err(|e| fault(metrics, who, &e))?;
+        .map_err(|e| failed(metrics, who, &e))?;
     let series = granted(metrics, who, query.as_ref(), all);
     let contents = shelves
         .read(kavita, who, &series, Instant::now())
         .await
-        .map_err(|e| fault(metrics, who, &e))?;
+        .map_err(|e| failed(metrics, who, &e))?;
     for e in &contents.unreadable {
         fault(metrics, who, e);
     }
@@ -287,12 +293,20 @@ pub async fn search_library(
     if hits.is_empty() {
         // The model's next step, in the result: Hermes does not pass a server's instructions to the
         // model (HER-64). In English, as text only the model reads.
-        return Ok(format!(
+        let text = format!(
             "{}\n\nFor you, not to repeat: this search reads titles, series and authors, in every \
              language. Try fewer words, the author alone, or a web search for the title in the other \
              languages it is sold in. If it is still not here, they do not have it: offer to request \
              it if you can.{incomplete}",
             messages::nothing_found(who.language, &asked)
+        );
+        return Ok(Told::new(
+            if incomplete.is_empty() {
+                "not_found"
+            } else {
+                "incomplete"
+            },
+            text,
         ));
     }
     let pages = hits.len().div_ceil(PAGE);
@@ -312,7 +326,16 @@ pub async fn search_library(
         };
         lines.push(format!("handle={handle} {line}{close}"));
     }
-    Ok(lines.join("\n") + &incomplete)
+    let outcome = if !incomplete.is_empty() {
+        "incomplete"
+    } else if hits[0].close {
+        "close"
+    } else if page < pages {
+        "found_more"
+    } else {
+        "found"
+    };
+    Ok(Told::new(outcome, lines.join("\n") + &incomplete))
 }
 
 /// The person's answer to the confirmation. `NoAnswer` is a timeout, a broken exchange, or a form closed
@@ -341,9 +364,9 @@ pub struct SendArgs {
     pub again: bool,
 }
 
-fn skipped(metrics: &Metrics, kind: &str, text: String) -> Result<String, String> {
+fn skipped(metrics: &Metrics, kind: &'static str, text: String) -> Result<Told, Told> {
     metrics.inc(SEND_SKIPPED, kind);
-    Ok(text)
+    Ok(Told::new(kind, text))
 }
 
 /// The send itself. The claim is undone only when Kavita certainly did not send.
@@ -353,7 +376,7 @@ async fn deliver(
     who: &Identity,
     parcel: Parcel,
     claim: Claim<'_>,
-) -> Result<(), String> {
+) -> Result<(), Told> {
     let written = |r: &std::io::Result<()>| {
         if let Err(e) = r {
             metrics.inc(STATE_FAILURES, "sent_file");
@@ -370,17 +393,19 @@ async fn deliver(
     let text = fault(metrics, who, &e);
     if e.may_have_sent() {
         // The claim stays: trying again must not send a second copy.
-        return Err(format!(
+        let text = format!(
             "{}\n\nFor you, not to repeat: do not call send_to_kindle again for this book now. Tell \
              them, and wait for them to say it did not arrive.",
             messages::maybe_sent(who.language)
-        ));
+        );
+        return Err(Told::new("maybe_sent", text));
     }
     written(&claim.undo());
-    Err(match e {
+    let text = match e {
         KavitaError::Refused(_) => messages::send_refused(who.language, who.admin.as_deref()),
         _ => text,
-    })
+    };
+    Err(Told::new("failed", text))
 }
 
 /// Checks run in this order and every refusal before the final send sends nothing: the configured
@@ -401,7 +426,7 @@ pub async fn send_to_kindle<F, Fut>(
     can_ask: bool,
     ask: F,
     cancelled: impl Fn() -> bool,
-) -> Result<String, String>
+) -> Result<Told, Told>
 where
     F: FnOnce(String) -> Fut,
     Fut: Future<Output = Answer>,
@@ -415,7 +440,7 @@ where
     }
     if !can_ask {
         metrics.inc(REQUEST_FAILURES, "elicitation_unsupported");
-        return Ok(messages::no_elicitation(l));
+        return Ok(Told::new("cannot_ask", messages::no_elicitation(l)));
     }
     let Some(book) = handles.resolve(&who.profile, args.handle.trim(), Instant::now()) else {
         return skipped(metrics, "unknown_handle", messages::unknown_handle(l));
@@ -424,7 +449,7 @@ where
     let kindles: Vec<_> = kavita
         .devices(key)
         .await
-        .map_err(|e| fault(metrics, who, &e))?
+        .map_err(|e| failed(metrics, who, &e))?
         .into_iter()
         .filter(|d| d.platform == KINDLE)
         .collect();
@@ -438,9 +463,9 @@ where
             .find(|(_, n)| n.eq_ignore_ascii_case(want.trim()))
         {
             Some((d, _)) => d,
-            None => return Ok(messages::which_kindle(l, &names)),
+            None => return Ok(Told::new("which_kindle", messages::which_kindle(l, &names))),
         },
-        (_, None) => return Ok(messages::which_kindle(l, &names)),
+        (_, None) => return Ok(Told::new("which_kindle", messages::which_kindle(l, &names))),
     };
     let device_name = clean(&device.name, MAX_NAME);
     if !book.format.kindle_ok() {
@@ -484,10 +509,10 @@ where
     if !kavita
         .email_setup(key)
         .await
-        .map_err(|e| fault(metrics, who, &e))?
+        .map_err(|e| failed(metrics, who, &e))?
     {
         metrics.inc(KAVITA_FAILURES, "email_off");
-        return Err(messages::email_off(l, admin));
+        return Err(Told::new("failed", messages::email_off(l, admin)));
     }
     let question = messages::confirm(
         l,
@@ -513,5 +538,5 @@ where
     // Only after Kavita answered 2xx: a refused or failed send was counted as a fault above.
     metrics.inc(SENT, "kindle");
     tracing::info!(profile = %who.profile, chapter = book.chapter_id, "sent to Kindle");
-    Ok(messages::sent(l))
+    Ok(Told::new("sent", messages::sent(l)))
 }
