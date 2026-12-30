@@ -3,7 +3,7 @@
 [![M8ven Score](https://m8ven.ai/badge/mcp/dlepaux-kavita-mcp-da6n4s?v=50decdc9e71c09a547499a3b7e310971)](https://m8ven.ai/mcp/dlepaux-kavita-mcp-da6n4s?s=readme)
 
 An [MCP](https://modelcontextprotocol.io) server that lets each person in a household search their own
-[Kavita](https://www.kavitareader.com) libraries from a chat, and send one book to their Kindle. It
+[Kavita](https://www.kavitareader.com) libraries from a chat, and send books to their Kindle. It
 acts as that person, with their own Kavita API key, and sends nothing until they confirm in the chat.
 
 Every sentence a person reads is in the language they wrote in, or in their own when this build has no
@@ -14,7 +14,7 @@ file for it: English and French today, and [another is one JSON file](#add-a-lan
 | Tool | What it does |
 |------|--------------|
 | `search_library` | The books in the caller's libraries matching a title, a series or an author, or [every book](#what-a-search-finds) when no query is given. It says how many match and in which languages, then lists them 50 to a page, each with a short handle, its author, language, library, format and size, and, for a person with a Kindle, whether it can go to it. Read-only. |
-| `send_to_kindle` | Sends one book, named by a handle from the caller's own search, to the caller's Kindle registered in Kavita. It first asks the person to confirm (MCP form elicitation); a client that cannot ask sends nothing. A question left unanswered ends after 4 minutes with a reply that says so and nothing sent, so give the client a shorter timeout of its own. A book sent recently is [not sent twice](#a-book-is-sent-once). |
+| `send_to_kindle` | Sends up to 10 books, named in `handles` by the handles from the caller's own searches, to the caller's Kindle registered in Kavita. It first asks the person to confirm (MCP form elicitation), [once for all the books](#several-books-one-question); a client that cannot ask sends nothing. A question left unanswered ends after 4 minutes with a reply that says so and nothing sent, so give the client a shorter timeout of its own. A book sent recently is [not sent twice](#a-book-is-sent-once). |
 
 ### What a search finds
 
@@ -37,6 +37,20 @@ Any other correction, such as an author or a language, shows within those 6 hour
 
 This needs Kavita 0.9.1.4 or later.
 
+### Several books, one question
+
+The question lists the books that can go, and says first which cannot and why: a format a Kindle does not
+take, a book over the size limit, or one sent recently. When none can go, nothing is asked.
+
+After a yes, each book is its own Kavita call and its own email, one after the other, so the size limit is
+per book, and one failure does not stop the others. The answer names what was sent, what was not and why,
+and what may have been. A handle that is unknown or expired stops the call before the question. A book
+given twice counts once.
+
+Kavita can take minutes per book. kavita-mcp starts no send that could end more than 530 seconds after the
+call began, the question included, and names the books it had no time for. So give the client's tool call a
+timeout of 540 seconds or more, or it may stop waiting before it hears what was sent.
+
 ### A book is sent once
 
 A book can take minutes to reach a Kindle, and "try again" makes a model send it all again. So
@@ -48,7 +62,8 @@ kavita-mcp remembers each send, per book and per Kindle:
 | 5 minutes to 24 hours | is sent only with `again: true`, and the confirmation says it is another copy |
 | over 24 hours | is an ordinary send |
 
-A refusal says which book was held back, and when it was sent. A send Kavita refused (a 4xx) is
+The rule is per book: in one call, a recent repeat is held back and the other books go. A refusal says
+which book was held back, and when it was sent. A send Kavita refused (a 4xx) is
 forgotten, so it can be tried again at once. One that ended in a timeout or a 5xx counts as sent, since
 the mail may have left. Set `KAVITA_MCP_SENT_FILE` on a volume, or a restart forgets every send.
 
@@ -145,7 +160,7 @@ Then point an MCP client that supports form elicitation at `http://<host>:8080/m
   kavita-mcp sends only books that appeared in that person's search of their configured libraries.
 - **Nothing sent without a yes.** The format, size and Kavita's email setting are checked before
   asking; the send happens only after the person accepts, and not if the call was cancelled first.
-- **One chapter per send**, never a whole series.
+- **One chapter per Kavita call**, at most 10 books per question, and never a whole series.
 - **What it never logs or returns:** bearer tokens, Kavita keys and Kindle email addresses (the
   address is dropped while Kavita's answer is decoded, so it is never held). Kavita's own error text
   is never shown to the person; a short, control-stripped excerpt of it may be logged.
@@ -181,9 +196,9 @@ read the first increase.
 | `kavita_mcp_request_failures_total` | `elicitation_unsupported` |
 | `kavita_mcp_auth_failures_total` | `mcp_token` |
 | `kavita_mcp_search_skipped_total` | `library_not_granted` (Kavita and the configuration disagree: worth an alert) |
-| `kavita_mcp_send_skipped_total` | `unknown_handle`, `no_kindle`, `format`, `too_large`, `already_sent`, `declined`, `unanswered` (user outcomes) |
+| `kavita_mcp_send_skipped_total` | `unknown_handle`, `no_kindle`, `format`, `too_large`, `already_sent`, `declined`, `unanswered`, `not_tried` (the call ran out of time or was cancelled). Counted per book |
 | `kavita_mcp_language_skipped_total` | `unsupported_language` (the model named a language with no file in `locales/`, so the person read their own) |
-| `kavita_mcp_sent_total` | `kindle` (a send Kavita accepted; no label names the person) |
+| `kavita_mcp_sent_total` | `kindle` (a book Kavita accepted to send; no label names the person) |
 | `kavita_mcp_state_failures_total` | `sent_file` (`KAVITA_MCP_SENT_FILE` was damaged at start-up, or a send was not written to it) |
 
 Every answered tool call is counted too, by `tool`, also from zero:
@@ -197,9 +212,10 @@ Every answered tool call is counted too, by `tool`, also from zero:
 | Tool | Outcomes |
 |------|----------|
 | `search_library` | `found`, `found_more`, `close`, `not_found`, `incomplete`, `failed` |
-| `send_to_kindle` | `sent`, `declined`, `unanswered`, `already_sent`, `no_kindle`, `unknown_handle`, `which_kindle`, `format`, `too_large`, `cannot_ask`, `maybe_sent`, `failed` |
+| `send_to_kindle` | `sent`, `partial`, `declined`, `unanswered`, `already_sent`, `no_kindle`, `unknown_handle`, `which_kindle`, `format`, `too_large`, `bad_count`, `not_tried`, `cannot_ask`, `maybe_sent`, `failed` |
 
-`failed` is a backend that failed, which the counters above split by cause. No label names a person or
+A `send_to_kindle` call has one outcome: `sent` when every book went, `partial` when some did, otherwise the
+gravest reason none did. `failed` is a backend that failed, which the counters above split by cause. No label names a person or
 a title.
 
 ## Development

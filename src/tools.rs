@@ -1,13 +1,12 @@
-//! The two tools as plain async functions over a `Kavita`, the counters, the handles and the caller's
-//! identity. The rmcp layer (`http.rs`) only extracts the identity and the elicitation; the
-//! confirmation is passed in as `ask`, so every path that must send nothing is testable without a client.
+//! What the tools share, and `search_library`, as plain async functions over a `Kavita`, the counters, the
+//! handles and the caller's identity; `send_to_kindle` is in `send.rs`. The rmcp layer (`http.rs`) only
+//! extracts the identity and the elicitation.
 //!
 //! `Ok` is text for the model; `Err` is text too, returned as a tool error. Both say what the call
 //! came to, for the metrics.
 
 use std::collections::BTreeMap;
-use std::future::Future;
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
 
 use rmcp::schemars;
 use serde::Deserialize;
@@ -15,37 +14,33 @@ use serde::Deserialize;
 use crate::call::Told;
 use crate::config::{Identity, Language};
 use crate::handles::{Book, Handles};
-use crate::kavita::{Chapter, Format, Kavita, KavitaError, Series, KINDLE};
+use crate::kavita::{Chapter, Format, Kavita, KavitaError, Series};
 use crate::library::{self, Fit, Query, Shelves};
 use crate::messages::{self, clean};
-use crate::metrics::{
-    Metrics, KAVITA_FAILURES, LANGUAGE_SKIPPED, REQUEST_FAILURES, SEARCH_SKIPPED, SEND_SKIPPED,
-    SENT, STATE_FAILURES,
-};
-use crate::sent::{Claim, Parcel, Refused, Sent};
+use crate::metrics::{Metrics, KAVITA_FAILURES, LANGUAGE_SKIPPED, SEARCH_SKIPPED};
 
 const MAX_TITLE: usize = 120;
-const MAX_NAME: usize = 64;
+pub(crate) const MAX_NAME: usize = 64;
 const MAX_QUERY: usize = 100;
 /// Long enough for every book of a prolific author on one page.
 const PAGE: usize = 50;
 const MAX_AUTHORS: usize = 4;
 
 /// Counts the fault and words it for the person.
-fn fault(metrics: &Metrics, who: &Identity, e: &KavitaError) -> String {
+pub(crate) fn fault(metrics: &Metrics, who: &Identity, e: &KavitaError) -> String {
     metrics.inc(KAVITA_FAILURES, e.kind());
     tracing::warn!(profile = %who.profile, kind = e.kind(), detail = ?e, "Kavita call failed");
     messages::kavita_fault(who.language, who.admin.as_deref(), e)
 }
 
-fn failed(metrics: &Metrics, who: &Identity, e: &KavitaError) -> Told {
+pub(crate) fn failed(metrics: &Metrics, who: &Identity, e: &KavitaError) -> Told {
     Told::new("failed", fault(metrics, who, e))
 }
 
 /// The caller as they wrote this message: in the language the model names when this build has a
 /// locale for it, else in the profile's. No code is the model's own fallback and is not counted; a
 /// code this build lacks is, because the person then reads a language they did not write in.
-fn writing_in(who: &Identity, code: Option<&str>, metrics: &Metrics) -> Identity {
+pub(crate) fn writing_in(who: &Identity, code: Option<&str>, metrics: &Metrics) -> Identity {
     let mut who = who.clone();
     // Blank is the model leaving the argument empty, not naming a language: treated as absent.
     let Some(code) = code.map(str::trim).filter(|c| !c.is_empty()) else {
@@ -336,207 +331,4 @@ pub async fn search_library(
         "found"
     };
     Ok(Told::new(outcome, lines.join("\n") + &incomplete))
-}
-
-/// The person's answer to the confirmation. `NoAnswer` is a timeout, a broken exchange, or a form closed
-/// without a choice, which is also how a chat client reports its own timeout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Answer {
-    Accepted,
-    Declined,
-    NoAnswer,
-}
-
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct SendArgs {
-    /// The handle search_library gave for the book. Never a number.
-    pub handle: String,
-    /// The Kindle's name, only when the person has several.
-    #[serde(default)]
-    pub kindle: Option<String>,
-    /// The ISO 639-1 code of the language the person wrote in, such as "en". Replies use it.
-    #[serde(default)]
-    pub language: Option<String>,
-    /// Sends another copy of a book sent recently. True only when this tool has already answered that
-    /// the book was sent, and the person, told so, asked for another copy.
-    #[serde(default)]
-    pub again: bool,
-}
-
-fn skipped(metrics: &Metrics, kind: &'static str, text: String) -> Result<Told, Told> {
-    metrics.inc(SEND_SKIPPED, kind);
-    Ok(Told::new(kind, text))
-}
-
-/// The send itself. The claim is undone only when Kavita certainly did not send.
-async fn deliver(
-    kavita: &Kavita,
-    metrics: &Metrics,
-    who: &Identity,
-    parcel: Parcel,
-    claim: Claim<'_>,
-) -> Result<(), Told> {
-    let written = |r: &std::io::Result<()>| {
-        if let Err(e) = r {
-            metrics.inc(STATE_FAILURES, "sent_file");
-            tracing::error!(error = %e, "the sent file was not written: a restart reads an old one");
-        }
-    };
-    written(&claim.saved);
-    let Err(e) = kavita
-        .send_to(&who.kavita_key, parcel.device, parcel.chapter)
-        .await
-    else {
-        return Ok(());
-    };
-    let text = fault(metrics, who, &e);
-    if e.may_have_sent() {
-        // The claim stays: trying again must not send a second copy.
-        let text = format!(
-            "{}\n\nFor you, not to repeat: do not call send_to_kindle again for this book now. Tell \
-             them, and wait for them to say it did not arrive.",
-            messages::maybe_sent(who.language)
-        );
-        return Err(Told::new("maybe_sent", text));
-    }
-    written(&claim.undo());
-    let text = match e {
-        KavitaError::Refused(_) => messages::send_refused(who.language, who.admin.as_deref()),
-        _ => text,
-    };
-    Err(Told::new("failed", text))
-}
-
-/// Checks run in this order and every refusal before the final send sends nothing: the configured
-/// Kindle flag, elicitation support, the handle, the Kindle in Kavita, the format, the size, a recent
-/// send of the same book, Kavita's email setting, the confirmation, and a send made while it was asked.
-///
-/// # Errors
-/// A Kavita fault, or email switched off, counted, as the person's sentence.
-#[allow(clippy::too_many_arguments)]
-pub async fn send_to_kindle<F, Fut>(
-    kavita: &Kavita,
-    metrics: &Metrics,
-    handles: &Handles,
-    sent: &Sent,
-    who: &Identity,
-    args: SendArgs,
-    limit: u64,
-    can_ask: bool,
-    ask: F,
-    cancelled: impl Fn() -> bool,
-) -> Result<Told, Told>
-where
-    F: FnOnce(String) -> Fut,
-    Fut: Future<Output = Answer>,
-{
-    let who = &writing_in(who, args.language.as_deref(), metrics);
-    let (l, admin) = (who.language, who.admin.as_deref());
-    // The chat should not offer this tool to such a person; the server does not rely on it.
-    if !who.kindle {
-        tracing::info!(profile = %who.profile, "send_to_kindle refused: no Kindle configured");
-        return skipped(metrics, "no_kindle", messages::no_kindle(l, admin));
-    }
-    if !can_ask {
-        metrics.inc(REQUEST_FAILURES, "elicitation_unsupported");
-        return Ok(Told::new("cannot_ask", messages::no_elicitation(l)));
-    }
-    let Some(book) = handles.resolve(&who.profile, args.handle.trim(), Instant::now()) else {
-        return skipped(metrics, "unknown_handle", messages::unknown_handle(l));
-    };
-    let key = &who.kavita_key;
-    let kindles: Vec<_> = kavita
-        .devices(key)
-        .await
-        .map_err(|e| failed(metrics, who, &e))?
-        .into_iter()
-        .filter(|d| d.platform == KINDLE)
-        .collect();
-    let names: Vec<String> = kindles.iter().map(|d| clean(&d.name, MAX_NAME)).collect();
-    let device = match (kindles.len(), args.kindle.as_deref()) {
-        (0, _) => return skipped(metrics, "no_kindle", messages::no_kindle(l, admin)),
-        (1, _) => &kindles[0],
-        (_, Some(want)) => match kindles
-            .iter()
-            .zip(&names)
-            .find(|(_, n)| n.eq_ignore_ascii_case(want.trim()))
-        {
-            Some((d, _)) => d,
-            None => return Ok(Told::new("which_kindle", messages::which_kindle(l, &names))),
-        },
-        (_, None) => return Ok(Told::new("which_kindle", messages::which_kindle(l, &names))),
-    };
-    let device_name = clean(&device.name, MAX_NAME);
-    if !book.format.kindle_ok() {
-        return skipped(
-            metrics,
-            "format",
-            messages::bad_format(l, &book.title, book.format.label()),
-        );
-    }
-    if book.bytes >= limit {
-        return skipped(
-            metrics,
-            "too_large",
-            messages::too_large(l, &book.title, book.bytes, limit),
-        );
-    }
-    let parcel = Parcel {
-        device: device.id,
-        chapter: book.chapter_id,
-    };
-    let now = SystemTime::now();
-    let already_sent = |refused: Refused| {
-        tracing::info!(profile = %who.profile, chapter = book.chapter_id, "send_to_kindle refused: sent recently");
-        // The model's next step, in English, as search_library's empty result gives it.
-        let from = match refused.wait.as_millis().div_ceil(60_000) {
-            0 => String::new(),
-            minutes => format!(", and not before {minutes} min from now"),
-        };
-        let text = format!(
-            "{}\n\nFor you, not to repeat: this call sent nothing. Tell them so. Only if they then ask \
-             for another copy{from}, call send_to_kindle with again: true.",
-            // A fresh time: the form can have stayed open for minutes.
-            messages::already_sent(l, &book.title, &device_name, refused.at.age(SystemTime::now()))
-        );
-        skipped(metrics, "already_sent", text)
-    };
-    let last = match sent.check(parcel, args.again, now) {
-        Ok(last) => last,
-        Err(refused) => return already_sent(refused),
-    };
-    if !kavita
-        .email_setup(key)
-        .await
-        .map_err(|e| failed(metrics, who, &e))?
-    {
-        metrics.inc(KAVITA_FAILURES, "email_off");
-        return Err(Told::new("failed", messages::email_off(l, admin)));
-    }
-    let question = messages::confirm(
-        l,
-        &book.title,
-        book.format.label(),
-        book.bytes,
-        &device_name,
-        last.map(|at| at.age(now)),
-    );
-    match ask(question).await {
-        Answer::Accepted if !cancelled() => {}
-        Answer::Declined => return skipped(metrics, "declined", messages::not_sent(l)),
-        // No answer in time, or an accept that arrived after the call was abandoned.
-        Answer::Accepted | Answer::NoAnswer => {
-            return skipped(metrics, "unanswered", messages::no_answer(l))
-        }
-    }
-    let claim = match sent.claim(parcel, last, SystemTime::now()) {
-        Ok(claim) => claim,
-        Err(refused) => return already_sent(refused),
-    };
-    deliver(kavita, metrics, who, parcel, claim).await?;
-    // Only after Kavita answered 2xx: a refused or failed send was counted as a fault above.
-    metrics.inc(SENT, "kindle");
-    tracing::info!(profile = %who.profile, chapter = book.chapter_id, "sent to Kindle");
-    Ok(Told::new("sent", messages::sent(l)))
 }

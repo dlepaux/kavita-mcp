@@ -8,14 +8,21 @@
 use std::time::Duration;
 
 use kavita_mcp::config::Language;
-use kavita_mcp::kavita::KavitaError;
+use kavita_mcp::kavita::{Format, KavitaError};
 use kavita_mcp::messages as m;
 
 fn render(l: Language, admin: Option<&str>) -> Vec<String> {
     // A title holding braces must come out verbatim, never read as a placeholder.
     let odd = "{title} {admin}";
-    let one = vec!["Kindle".to_string()];
-    let two = vec!["Kindle d'Alice".to_string(), "Bob's Kindle".to_string()];
+    let two = ["Kindle d'Alice", "Bob's Kindle"];
+    let line = |title, format, bytes, sent_ago| m::Line {
+        title,
+        format,
+        bytes,
+        sent_ago,
+    };
+    let ago = Some(Duration::from_secs(780));
+    let three = ["Emma", odd, "Candide"];
     vec![
         m::size(l, 0),
         m::size(l, 2_202_009),
@@ -23,36 +30,46 @@ fn render(l: Language, admin: Option<&str>) -> Vec<String> {
         m::size(l, 43_000_000),
         m::nothing_found(l, "Le Petit Prince"),
         m::nothing_found(l, odd),
-        m::unknown_handle(l),
+        m::unknown_handle(l, 1),
+        m::unknown_handle(l, 2),
         m::no_kindle(l, admin),
-        m::which_kindle(l, &one),
         m::which_kindle(l, &two),
-        m::bad_format(l, "Watchmen", "CBZ"),
-        m::bad_format(l, odd, "MOBI"),
+        m::bad_format(l, "Watchmen", Format::Archive),
+        m::bad_format(l, odd, Format::Unknown),
         m::too_large(l, "Les Misérables", 43_000_000, 26_214_400),
         m::email_off(l, admin),
         m::confirm(
             l,
-            "The Midnight Library",
-            "EPUB",
-            2_202_009,
             "Alice's Kindle",
-            None,
+            &[line("The Midnight Library", "EPUB", 2_202_009, None)],
         ),
-        m::confirm(l, odd, "PDF", 1_048_576, odd, None),
+        m::confirm(l, odd, &[line(odd, "PDF", 1_048_576, None)]),
+        m::confirm(l, odd, &[line(odd, "PDF", 1_048_576, ago)]),
         m::confirm(
             l,
             odd,
-            "PDF",
-            1_048_576,
-            odd,
-            Some(Duration::from_secs(780)),
+            &[
+                line("Emma", "EPUB", 2_202_009, None),
+                line(odd, "PDF", 1_048_576, ago),
+                line("Candide", "EPUB", 1_048_576, None),
+            ],
         ),
         m::already_sent(l, odd, odd, Duration::from_secs(7200)),
-        m::maybe_sent(l),
+        m::maybe_sent(l, &["Emma"]),
+        m::maybe_sent(l, &three),
+        m::not_delivered(l, &["Emma"], &m::send_refused(l, admin)),
+        m::not_delivered(
+            l,
+            &three,
+            &m::kavita_fault(l, admin, &KavitaError::Unreachable),
+        ),
+        m::not_tried(l, &["Emma"]),
+        m::not_tried(l, &three),
         m::not_sent(l),
         m::no_answer(l),
-        m::sent(l),
+        m::sent(l, &["Emma"]),
+        m::sent(l, &["Emma", "Candide"]),
+        m::sent(l, &three),
         m::kavita_fault(l, admin, &KavitaError::Unreachable),
         m::kavita_fault(l, admin, &KavitaError::KeyRejected),
         m::kavita_fault(l, admin, &KavitaError::Http5xx),

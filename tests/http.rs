@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use kavita_mcp::config::{Identity, Language};
 use kavita_mcp::handles::Handles;
-use kavita_mcp::http::{build_router, router_with, App};
+use kavita_mcp::http::{build_router, router_with, App, CALL_LIMIT};
 use kavita_mcp::kavita::Kavita;
 use kavita_mcp::library::Shelves;
 use kavita_mcp::metrics::Metrics;
@@ -51,6 +51,7 @@ fn app(kavita_url: &str) -> Arc<App> {
             person("bob", BOB_TOKEN, Language::parse("en").unwrap()),
         ],
         send_size_limit: 26_214_400,
+        call_limit: CALL_LIMIT,
     })
 }
 
@@ -228,7 +229,7 @@ async fn search_then_send(
         token_send,
         chat.clone(),
         "send_to_kindle",
-        json!({"handle": handle_in(&found)}),
+        json!({"handles": [handle_in(&found)]}),
     )
     .await;
     let asked = chat.asked.lock().unwrap().clone();
@@ -255,7 +256,7 @@ async fn end_to_end_an_accept_sends_one_chapter_as_the_token_holder() {
         Some(ElicitationAction::Accept),
     )
     .await;
-    assert!(text(&sent).contains("Envoyé"), "{}", text(&sent));
+    assert!(text(&sent).contains("J'ai envoyé"), "{}", text(&sent));
     assert_eq!(asked.len(), 1);
     assert!(
         asked[0].contains("Le Bleu des abysses")
@@ -295,7 +296,7 @@ async fn end_to_end_a_decline_sends_nothing() {
         Some(ElicitationAction::Decline),
     )
     .await;
-    assert!(text(&sent).contains("Pas envoyé"));
+    assert!(text(&sent).contains("je n'envoie rien"));
     assert!(send_bodies(&s).await.is_empty());
 }
 
@@ -305,7 +306,7 @@ async fn end_to_end_another_bearer_cannot_use_the_handle() {
     let (sent, asked) =
         search_then_send(&s, ALICE_TOKEN, BOB_TOKEN, Some(ElicitationAction::Accept)).await;
     assert!(
-        text(&sent).contains("Search for it again"),
+        text(&sent).contains("lost track of a book"),
         "{}",
         text(&sent)
     );
@@ -317,7 +318,7 @@ async fn end_to_end_a_client_without_elicitation_sends_nothing() {
     let s = alices_kavita().await;
     let (sent, _) = search_then_send(&s, ALICE_TOKEN, ALICE_TOKEN, None).await;
     assert!(
-        text(&sent).contains("rien n'a été envoyé"),
+        text(&sent).contains("je n'ai rien envoyé"),
         "{}",
         text(&sent)
     );
@@ -345,7 +346,7 @@ async fn no_output_ever_carries_an_email_address() {
         ALICE_TOKEN,
         chat.clone(),
         "send_to_kindle",
-        json!({"handle": handle_in(&found)}),
+        json!({"handles": [handle_in(&found)]}),
     )
     .await;
     for out in [text(&found), text(&sent)]
@@ -391,6 +392,13 @@ async fn the_tools_are_listed_with_their_hints() {
     // The tool confirms by itself; a model that asks first makes the person answer twice (eval, 2026-10-19).
     let said = send.description.as_deref().unwrap_or_default();
     assert!(said.contains("do not ask them first"), "{said}");
+    // How many books one call takes is what the model reads in the schema.
+    let handles = &send.input_schema["properties"]["handles"];
+    assert_eq!(
+        (&handles["minItems"], &handles["maxItems"]),
+        (&json!(1), &json!(10)),
+        "{handles}"
+    );
 
     // Neither the shared tool list nor the instructions may tell a person without a Kindle about one
     // (HER-85): the Kindle clause lives on send_to_kindle, the tool such a person is never given.
@@ -474,7 +482,7 @@ async fn unanswered(
         StreamableHttpClientTransportConfig::with_uri(uri).auth_header(ALICE_TOKEN),
     );
     let client = Silent.serve(transport).await.expect("initialize");
-    let args = json!({"handle": handle_in(&found)});
+    let args = json!({"handles": [handle_in(&found)]});
     let request = CallToolRequestParams::new("send_to_kindle")
         .with_arguments(args.as_object().unwrap().clone());
     let reply = match tokio::time::timeout(patience, client.call_tool(request)).await {
@@ -493,7 +501,7 @@ async fn a_confirmation_nobody_answers_ends_the_call_with_a_clear_reply() {
     let minute = Duration::from_secs(60);
     let (reply, metrics) = unanswered(Duration::from_millis(600), minute, minute / 6).await;
     let reply = reply.expect("a reply");
-    assert!(reply.contains("Rien n'a été confirmé"), "{reply}");
+    assert!(reply.contains("Je n'ai pas eu de réponse"), "{reply}");
     for line in [
         "kavita_mcp_tool_calls_total{outcome=\"found\",tool=\"search_library\"} 1",
         "kavita_mcp_tool_calls_total{outcome=\"unanswered\",tool=\"send_to_kindle\"} 1",
@@ -519,9 +527,34 @@ async fn a_cancelled_prompt_is_not_told_as_a_refusal() {
     let cancel = Some(ElicitationAction::Cancel);
     let (sent, _) = search_then_send(&s, ALICE_TOKEN, ALICE_TOKEN, cancel).await;
     assert!(
-        text(&sent).contains("Rien n'a été confirmé"),
+        text(&sent).contains("Je n'ai pas eu de réponse"),
         "{}",
         text(&sent)
+    );
+    assert!(send_bodies(&s).await.is_empty());
+}
+
+/// The server's own clock is wired to the send: with less time left than one Kavita call may take, a
+/// confirmed book is not sent, and is named.
+#[tokio::test]
+async fn a_call_without_time_for_a_send_says_so_and_sends_nothing() {
+    let s = alices_kavita().await;
+    let mut late = app(&s.uri());
+    // Kavita's timeout in these tests is 5 s.
+    Arc::get_mut(&mut late).unwrap().call_limit = Duration::from_secs(4);
+    let base = serve(late).await;
+    let chat = Chat {
+        answer: Some(ElicitationAction::Accept),
+        asked: Arc::default(),
+    };
+    let query = json!({"query": "abysses"});
+    let found = call(&base, ALICE_TOKEN, chat.clone(), "search_library", query).await;
+    let args = json!({"handles": [handle_in(&found)]});
+    let sent = call(&base, ALICE_TOKEN, chat, "send_to_kindle", args).await;
+    let said = text(&sent);
+    assert!(
+        said.contains("Je n'ai pas eu le temps d'envoyer « Le Bleu"),
+        "{said}"
     );
     assert!(send_bodies(&s).await.is_empty());
 }
