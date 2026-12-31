@@ -22,7 +22,8 @@ pub const TOOL_BYTES: &str = "kavita_mcp_tool_answer_bytes";
 /// Each tool and what a call to it can come to. No alert reads these: `failed` and `incomplete` are
 /// counted again, by cause, in the counters below, which have the rules. `found_more` is a page that
 /// says there are others, `close` a search where no book matches every word, and `incomplete` an
-/// answer that says some series could not be read.
+/// answer that says some series could not be read. A send is one call for several books: `sent` is all of
+/// them, `partial` some, and with none sent the outcome is the gravest one among them.
 const TOOLS: [(&str, &[&str]); 2] = [
     (
         "search_library",
@@ -39,6 +40,7 @@ const TOOLS: [(&str, &[&str]); 2] = [
         "send_to_kindle",
         &[
             "sent",
+            "partial",
             "declined",
             "unanswered",
             "already_sent",
@@ -48,15 +50,18 @@ const TOOLS: [(&str, &[&str]); 2] = [
             "format",
             "too_large",
             "cannot_ask",
+            "bad_count",
+            "not_tried",
             "maybe_sent",
             "failed",
         ],
     ),
 ];
 
-/// send_skipped is user outcomes, not worth an alert; search_skipped is worth one, because a drop means
-/// Kavita and the configured grant disagree. language_skipped is a person answered in their profile's
-/// language instead of the one the model named: rare, and each one is a language this build could add.
+/// sent and send_skipped count books, not calls. send_skipped is user outcomes, not worth an alert;
+/// search_skipped is worth one, because a drop means Kavita and the configured grant disagree.
+/// language_skipped is a person answered in their profile's language instead of the one the model named:
+/// rare, and each one is a language this build could add.
 /// sent is the only success counter: without it a send Kavita accepted is invisible next to the skips
 /// and faults. Its kind is the destination, never the person: identity stays out of every label.
 const COUNTERS: [(&str, &str, &[&str]); 8] = [
@@ -84,7 +89,7 @@ const COUNTERS: [(&str, &str, &[&str]); 8] = [
     ),
     (
         SEND_SKIPPED,
-        "send_to_kindle calls that sent nothing, by user outcome",
+        "Books send_to_kindle did not send, by user outcome",
         &[
             "unknown_handle",
             "no_kindle",
@@ -93,6 +98,7 @@ const COUNTERS: [(&str, &str, &[&str]); 8] = [
             "already_sent",
             "declined",
             "unanswered",
+            "not_tried",
         ],
     ),
     (
@@ -102,7 +108,7 @@ const COUNTERS: [(&str, &str, &[&str]); 8] = [
     ),
     (
         SENT,
-        "send_to_kindle calls Kavita accepted, by destination",
+        "Books Kavita accepted to send, by destination",
         &["kindle"],
     ),
     (
@@ -246,7 +252,7 @@ mod tests {
                 assert!(text.contains(&line), "missing {line}");
             }
         }
-        assert_eq!(COUNTERS.iter().map(|c| c.2.len()).sum::<usize>(), 18);
+        assert_eq!(COUNTERS.iter().map(|c| c.2.len()).sum::<usize>(), 19);
     }
 
     #[test]

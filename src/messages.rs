@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use crate::config::Language;
-use crate::kavita::KavitaError;
+use crate::kavita::{Format, KavitaError};
 
 /// "Tell X." with the configured name, or the role when none is set: two keys, because the two forms
 /// are worded differently in each language.
@@ -43,8 +43,23 @@ pub fn nothing_found(l: Language, query: &str) -> String {
     l.render("nothing_found", &[("query", query)])
 }
 
-pub fn unknown_handle(l: Language) -> String {
-    l.text("unknown_handle").into()
+/// `n` books asked for by a handle this person does not have.
+pub fn unknown_handle(l: Language, n: usize) -> String {
+    l.render(&l.plural("unknown_handle", n), &[("n", &n.to_string())])
+}
+
+/// Names in the language's quotation marks: "A", "B" and "C".
+fn listed(l: Language, names: &[&str]) -> String {
+    let quoted: Vec<String> = names
+        .iter()
+        .map(|n| l.render("quoted", &[("name", n)]))
+        .collect();
+    match quoted.split_last() {
+        Some((end, start)) if !start.is_empty() => {
+            l.render("list_and", &[("first", &start.join(", ")), ("last", end)])
+        }
+        _ => quoted.join(", "),
+    }
 }
 
 pub fn no_kindle(l: Language, admin: Option<&str>) -> String {
@@ -54,18 +69,19 @@ pub fn no_kindle(l: Language, admin: Option<&str>) -> String {
     }
 }
 
-/// Read by the model, which then asks the person: in the person's language all the same.
-pub fn which_kindle(l: Language, names: &[String]) -> String {
-    let list = names
-        .iter()
-        .map(|n| l.render("kindle_in_list", &[("name", n)]))
-        .collect::<Vec<_>>()
-        .join(", ");
-    l.render("which_kindle", &[("list", &list)])
+pub fn which_kindle(l: Language, names: &[&str]) -> String {
+    l.render("which_kindle", &[("list", &listed(l, names))])
 }
 
-pub fn bad_format(l: Language, title: &str, format: &str) -> String {
-    l.render("bad_format", &[("title", title), ("format", format)])
+/// The format is named when a person would know its name.
+pub fn bad_format(l: Language, title: &str, format: Format) -> String {
+    match format {
+        Format::Image | Format::Unknown => l.render("bad_format_unnamed", &[("title", title)]),
+        Format::Archive | Format::Epub | Format::Pdf => l.render(
+            "bad_format",
+            &[("title", title), ("format", format.label())],
+        ),
+    }
 }
 
 pub fn too_large(l: Language, title: &str, bytes: u64, limit: u64) -> String {
@@ -93,31 +109,54 @@ fn span(l: Language, d: Duration) -> String {
     l.render(key, &[("n", &n.to_string())])
 }
 
-/// `sent_ago` is set when this would be one more copy: the person must see that before accepting.
-pub fn confirm(
-    l: Language,
-    title: &str,
-    format: &str,
-    bytes: u64,
-    device: &str,
-    sent_ago: Option<Duration>,
-) -> String {
+/// One book of the confirmation. `sent_ago` is set when this would be one more copy: the person must see
+/// that before accepting.
+pub struct Line<'a> {
+    pub title: &'a str,
+    pub format: &'a str,
+    pub bytes: u64,
+    pub sent_ago: Option<Duration>,
+}
+
+/// One question for all the books: a sentence for one, a list for several.
+pub fn confirm(l: Language, device: &str, books: &[Line]) -> String {
+    let [b] = books else {
+        let list: Vec<String> = books.iter().map(|b| confirm_line(l, b)).collect();
+        return l.render(
+            "confirm_many",
+            &[
+                ("n", &books.len().to_string()),
+                ("device", device),
+                ("list", &list.join("\n")),
+            ],
+        );
+    };
     let question = l.render(
         "confirm",
         &[
-            ("title", title),
-            ("format", format),
-            ("size", &size(l, bytes)),
+            ("title", b.title),
+            ("format", b.format),
+            ("size", &size(l, b.bytes)),
             ("device", device),
         ],
     );
-    match sent_ago {
+    match b.sent_ago {
         None => question,
         Some(ago) => l.render(
             "confirm_again",
             &[("ago", &span(l, ago)), ("question", &question)],
         ),
     }
+}
+
+fn confirm_line(l: Language, b: &Line) -> String {
+    let size = size(l, b.bytes);
+    let mut args = vec![("title", b.title), ("format", b.format), ("size", &size)];
+    let Some(ago) = b.sent_ago.map(|ago| span(l, ago)) else {
+        return l.render("confirm_line", &args);
+    };
+    args.push(("ago", &ago));
+    l.render("confirm_line_again", &args)
 }
 
 /// "Asked Kavita to send", not "sent": true too of a send that may not have left.
@@ -129,8 +168,20 @@ pub fn already_sent(l: Language, title: &str, device: &str, ago: Duration) -> St
 }
 
 /// The send failed in a way that does not say whether the mail left ([`KavitaError::may_have_sent`]).
-pub fn maybe_sent(l: Language) -> String {
-    l.text("maybe_sent").into()
+pub fn maybe_sent(l: Language, titles: &[&str]) -> String {
+    let key = l.plural("maybe_sent", titles.len());
+    l.render(&key, &[("books", &listed(l, titles))])
+}
+
+/// Kavita certainly did not send these; `why` is a whole sentence.
+pub fn not_delivered(l: Language, titles: &[&str], why: &str) -> String {
+    let books = listed(l, titles);
+    l.render("not_delivered", &[("books", &books), ("why", why)])
+}
+
+/// Confirmed, but the call had no time left for these.
+pub fn not_tried(l: Language, titles: &[&str]) -> String {
+    l.render("not_tried", &[("books", &listed(l, titles))])
 }
 
 pub fn not_sent(l: Language) -> String {
@@ -142,8 +193,9 @@ pub fn no_answer(l: Language) -> String {
     l.text("no_answer").into()
 }
 
-pub fn sent(l: Language) -> String {
-    l.text("sent").into()
+pub fn sent(l: Language, titles: &[&str]) -> String {
+    let key = l.plural("sent", titles.len());
+    l.render(&key, &[("books", &listed(l, titles))])
 }
 
 /// Never Kavita's own text: a 400's body is in the person's Kavita locale and is logged, not shown.
@@ -167,7 +219,7 @@ pub fn no_elicitation(l: Language) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kavita::KavitaError;
+    use crate::kavita::{Format, KavitaError};
 
     fn fr() -> Language {
         Language::parse("fr").unwrap()
@@ -179,22 +231,36 @@ mod tests {
 
     /// Every sentence, rendered in both languages: none may be empty or identical across languages.
     fn all(l: Language, admin: Option<&str>) -> Vec<String> {
-        let names = vec!["A".to_string(), "B".to_string()];
+        let names = ["A", "B"];
+        let line = |sent_ago| Line {
+            title: "T",
+            format: "EPUB",
+            bytes: 2_200_000,
+            sent_ago,
+        };
+        let (new, repeat) = (line(None), line(Some(Duration::ZERO)));
         vec![
             nothing_found(l, "q"),
-            unknown_handle(l),
+            unknown_handle(l, 1),
+            unknown_handle(l, 2),
             no_kindle(l, admin),
             which_kindle(l, &names),
-            bad_format(l, "T", "CBZ"),
+            bad_format(l, "T", Format::Archive),
+            bad_format(l, "T", Format::Unknown),
             too_large(l, "T", 43_000_000, 26_214_400),
             email_off(l, admin),
-            confirm(l, "T", "EPUB", 2_200_000, "K", None),
-            confirm(l, "T", "EPUB", 2_200_000, "K", Some(Duration::ZERO)),
+            confirm(l, "K", std::slice::from_ref(&new)),
+            confirm(l, "K", std::slice::from_ref(&repeat)),
+            confirm(l, "K", &[new, repeat]),
             already_sent(l, "T", "K", Duration::ZERO),
-            maybe_sent(l),
+            maybe_sent(l, &["T"]),
+            maybe_sent(l, &names),
+            not_delivered(l, &names, "W"),
+            not_tried(l, &names),
             not_sent(l),
             no_answer(l),
-            sent(l),
+            sent(l, &["T"]),
+            sent(l, &names),
             kavita_fault(l, admin, &KavitaError::Unreachable),
             kavita_fault(l, admin, &KavitaError::KeyRejected),
             kavita_fault(l, admin, &KavitaError::Http5xx),
@@ -246,28 +312,11 @@ mod tests {
         );
         assert_eq!(
             send_refused(en(), Some("Bob")),
-            "Kavita refused to send it. Tell Bob."
+            "Kavita refused the request. Tell Bob."
         );
         assert_eq!(
             send_refused(fr(), Some("Bob")),
-            "Kavita a refusé de l'envoyer. Préviens Bob."
-        );
-        assert_eq!(
-            unknown_handle(en()),
-            "I can only send a book from your last search. Search for it again."
-        );
-        assert_eq!(not_sent(fr()), "Pas envoyé.");
-        assert_eq!(
-            sent(en()),
-            "Sent. It will be on your Kindle in a few minutes."
-        );
-        assert_eq!(
-            confirm(en(), "The Midnight Library", "EPUB", 2_202_009, "Alice's Kindle", None),
-            "Send \"The Midnight Library\" (EPUB, 2.1 MB) to your Kindle \"Alice's Kindle\"? ✅ to confirm, ❌ to cancel."
-        );
-        assert_eq!(
-            confirm(fr(), "Le Bleu des abysses", "EPUB", 2_202_009, "Kindle d'Alice", None),
-            "Envoyer « Le Bleu des abysses » (EPUB, 2,1 Mo) sur ta Kindle « Kindle d'Alice » ? ✅ pour confirmer, ❌ pour annuler."
+            "Kavita a refusé la demande. Préviens Bob."
         );
     }
 

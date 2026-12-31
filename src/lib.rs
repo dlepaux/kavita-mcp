@@ -7,5 +7,6 @@ pub mod library;
 pub mod locale;
 pub mod messages;
 pub mod metrics;
+pub mod send;
 pub mod sent;
 pub mod tools;

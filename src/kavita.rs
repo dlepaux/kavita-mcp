@@ -206,6 +206,7 @@ fn decode<T: DeserializeOwned>(path: &str, text: &str) -> Result<T, KavitaError>
 pub struct Kavita {
     http: reqwest::Client,
     base: String,
+    timeout: Duration,
 }
 
 impl Kavita {
@@ -217,7 +218,14 @@ impl Kavita {
                 .build()
                 .expect("static client config"),
             base: base.trim_end_matches('/').to_string(),
+            timeout,
         }
+    }
+
+    /// The longest one call can take.
+    #[must_use]
+    pub fn timeout(&self) -> Duration {
+        self.timeout
     }
 
     async fn call(

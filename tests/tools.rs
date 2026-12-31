@@ -9,13 +9,19 @@ use kavita_mcp::handles::Handles;
 use kavita_mcp::kavita::Kavita;
 use kavita_mcp::library::Shelves;
 use kavita_mcp::metrics::Metrics;
+use kavita_mcp::send::{send_to_kindle, Answer, Post, SendArgs};
 use kavita_mcp::sent::{Parcel, Sent, Windows};
-use kavita_mcp::tools::{self, send_to_kindle, Answer, SearchArgs, SendArgs};
+use kavita_mcp::tools::{self, SearchArgs};
 use serde_json::json;
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const LIMIT: u64 = 26_214_400;
+
+/// A client that would wait for ever.
+fn no_hurry() -> Duration {
+    Duration::MAX
+}
 
 fn who(profile: &str, language: Language, libraries: &[&str]) -> Identity {
     Identity {
@@ -471,25 +477,28 @@ async fn send_in(
     let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let log = asked.clone();
     let args = SendArgs {
-        handle,
+        handles: vec![handle],
         kindle: kindle.map(str::to_string),
         language: language.map(str::to_string),
         again: false,
     };
     let out = send_to_kindle(
-        &k,
-        m,
-        h,
-        &Sent::default(),
+        &Post {
+            kavita: &k,
+            metrics: m,
+            handles: h,
+            sent: &Sent::default(),
+            limit: LIMIT,
+        },
         me,
         args,
-        LIMIT,
         answer.is_some(),
         |q: String| async move {
             log.lock().unwrap().push(q);
             answer.unwrap()
         },
         || false,
+        no_hurry,
     )
     .await;
     let asked = asked.lock().unwrap().clone();
@@ -519,9 +528,12 @@ async fn the_happy_path_asks_then_sends_exactly_one_chapter() {
     let r = send(&s, &me, x, None, Some(Answer::Accepted), &m, &h).await;
     assert_eq!(
         told("send_to_kindle", r.out, "sent"),
-        "Envoyé. Il arrive sur ta Kindle d'ici quelques minutes."
+        "J'ai envoyé « Le Bleu des abysses ». Il arrive sur ta Kindle d'ici quelques minutes."
     );
-    assert_eq!(r.asked, vec!["Envoyer « Le Bleu des abysses » (EPUB, 2,1 Mo) sur ta Kindle « Kindle d'Alice » ? ✅ pour confirmer, ❌ pour annuler."]);
+    assert_eq!(
+        r.asked,
+        vec!["J'envoie « Le Bleu des abysses » (EPUB, 2,1 Mo) sur ta Kindle « Kindle d'Alice » ?"]
+    );
     assert_eq!(
         sends(&s).await,
         vec![json!({"deviceId": 3, "chapterIds": [10]})]
@@ -564,15 +576,18 @@ async fn send_written_in(language: Option<&str>, answer: Answer) -> (Run, Metric
 async fn an_english_writer_on_a_french_profile_is_asked_and_answered_in_english() {
     for code in ["en", " EN ", "en-US", "EN_gb"] {
         let (r, m) = send_written_in(Some(code), Answer::Accepted).await;
-        assert_eq!(r.asked, vec!["Send \"Le Bleu des abysses\" (EPUB, 2.1 MB) to your Kindle \"Kindle d'Alice\"? ✅ to confirm, ❌ to cancel."], "{code:?}");
+        assert_eq!(r.asked, vec!["Shall I send \"Le Bleu des abysses\" (EPUB, 2.1 MB) to your Kindle \"Kindle d'Alice\"?"], "{code:?}");
         assert_eq!(
             told("send_to_kindle", r.out, "sent"),
-            "Sent. It will be on your Kindle in a few minutes."
+            "I sent \"Le Bleu des abysses\". It will be on your Kindle in a few minutes."
         );
         assert_eq!(language_skipped(&m), "0");
     }
     let (r, _) = send_written_in(Some("en"), Answer::Declined).await;
-    assert_eq!(told("send_to_kindle", r.out, "declined"), "Not sent.");
+    assert_eq!(
+        told("send_to_kindle", r.out, "declined"),
+        "OK, not sent. Tell me if you change your mind."
+    );
 }
 
 #[tokio::test]
@@ -581,11 +596,14 @@ async fn without_a_language_the_profile_s_is_used_and_not_counted() {
     for code in [None, Some(""), Some("  "), Some("fr_FR")] {
         let (r, m) = send_written_in(code, Answer::Declined).await;
         assert!(
-            r.asked[0].starts_with("Envoyer « Le Bleu des abysses »"),
+            r.asked[0].starts_with("J'envoie « Le Bleu des abysses »"),
             "{code:?} {:?}",
             r.asked
         );
-        assert_eq!(told("send_to_kindle", r.out, "declined"), "Pas envoyé.");
+        assert_eq!(
+            told("send_to_kindle", r.out, "declined"),
+            "D'accord, je n'envoie rien. Dis-moi si tu changes d'avis."
+        );
         assert_eq!(language_skipped(&m), "0", "{code:?}");
     }
 }
@@ -595,10 +613,13 @@ async fn a_language_without_a_locale_falls_back_to_the_profile_s_and_is_counted(
     for code in ["de", "de-CH", "english", "-en"] {
         let (r, m) = send_written_in(Some(code), Answer::Declined).await;
         assert!(
-            r.asked[0].starts_with("Envoyer « Le Bleu des abysses »"),
+            r.asked[0].starts_with("J'envoie « Le Bleu des abysses »"),
             "{code:?}"
         );
-        assert_eq!(told("send_to_kindle", r.out, "declined"), "Pas envoyé.");
+        assert_eq!(
+            told("send_to_kindle", r.out, "declined"),
+            "D'accord, je n'envoie rien. Dis-moi si tu changes d'avis."
+        );
         assert_eq!(language_skipped(&m), "1", "{code:?}");
     }
 }
@@ -641,38 +662,12 @@ async fn search_words_what_the_person_reads_in_the_language_they_wrote_in() {
 
 #[test]
 fn language_and_again_are_optional_in_the_arguments() {
-    let args: SendArgs = serde_json::from_value(json!({"handle": "abc123"})).unwrap();
+    let args: SendArgs = serde_json::from_value(json!({"handles": ["abc123"]})).unwrap();
     assert_eq!(args.language, None);
     assert!(!args.again, "a repeat must be marked, never assumed");
     let args: SendArgs =
-        serde_json::from_value(json!({"handle": "abc123", "language": "en"})).unwrap();
+        serde_json::from_value(json!({"handles": ["abc123"], "language": "en"})).unwrap();
     assert_eq!(args.language.as_deref(), Some("en"));
-}
-
-#[tokio::test]
-async fn a_decline_or_no_answer_sends_nothing() {
-    let unanswered =
-        "Rien n'a été confirmé, donc rien n'a été envoyé. Redemande-moi quand tu veux.";
-    for (answer, said, kind) in [
-        (Answer::Declined, "Pas envoyé.", "declined"),
-        (Answer::NoAnswer, unanswered, "unanswered"),
-    ] {
-        let s = sendable(one_kindle(), true, 200).await;
-        let (m, h, me) = (Metrics::new(), Handles::default(), alice());
-        let x = handle_for(
-            &Kavita::new(&s.uri(), Duration::from_secs(5)),
-            &m,
-            &h,
-            &me,
-            "abysses",
-        )
-        .await;
-        let r = send(&s, &me, x, None, Some(answer), &m, &h).await;
-        assert_eq!(told("send_to_kindle", r.out, kind), said);
-        assert!(sends(&s).await.is_empty());
-        assert_eq!(counter(&m, "kavita_mcp_send_skipped_total", kind), "1");
-        assert_eq!(sent(&m), "0");
-    }
 }
 
 #[tokio::test]
@@ -682,26 +677,29 @@ async fn an_accept_after_the_call_was_cancelled_sends_nothing() {
     let k = Kavita::new(&s.uri(), Duration::from_secs(5));
     let x = handle_for(&k, &m, &h, &me, "abysses").await;
     let out = send_to_kindle(
-        &k,
-        &m,
-        &h,
-        &Sent::default(),
+        &Post {
+            kavita: &k,
+            metrics: &m,
+            handles: &h,
+            sent: &Sent::default(),
+            limit: LIMIT,
+        },
         &me,
         SendArgs {
-            handle: x,
+            handles: vec![x],
             kindle: None,
             language: None,
             again: false,
         },
-        LIMIT,
         true,
         |_| async { Answer::Accepted },
         || true,
+        no_hurry,
     )
     .await;
     assert_eq!(
         told("send_to_kindle", out, "unanswered"),
-        "Rien n'a été confirmé, donc rien n'a été envoyé. Redemande-moi quand tu veux."
+        "Je n'ai pas eu de réponse, donc je n'ai rien envoyé. Redemande-moi quand tu veux."
     );
     assert!(sends(&s).await.is_empty());
 }
@@ -720,10 +718,22 @@ async fn another_persons_handle_or_a_chapter_id_is_refused_without_a_send() {
     .await;
     let bob = who("bob", Language::parse("en").unwrap(), &["Fiction"]);
     for guess in [x, "10".to_string()] {
-        let r = send(&s, &bob, guess, None, Some(Answer::Accepted), &m, &h).await;
-        assert_eq!(
-            told("send_to_kindle", r.out, "unknown_handle"),
-            "I can only send a book from your last search. Search for it again."
+        let r = send(
+            &s,
+            &bob,
+            guess.clone(),
+            None,
+            Some(Answer::Accepted),
+            &m,
+            &h,
+        )
+        .await;
+        let said = told("send_to_kindle", r.out, "unknown_handle");
+        assert!(
+            said.starts_with(
+                "I've lost track of a book you asked for. I need to look it up again.\n"
+            ) && said.contains(&format!("theirs: {guess}. Call search_library")),
+            "{said}"
         );
         assert!(r.asked.is_empty());
     }
@@ -827,6 +837,10 @@ async fn several_kindles_need_a_name_matched_case_insensitively() {
             "{out}"
         );
         assert!(!out.contains("@"), "an email leaked: {out}");
+        assert!(
+            out.starts_with("Tu as plusieurs Kindle : « Kindle d'Alice » et « Paperwhite ». Laquelle veux-tu utiliser ?\n"),
+            "what the model must do is no part of the person's sentence: {out}"
+        );
         assert!(r.asked.is_empty());
     }
     assert!(sends(&s).await.is_empty());
@@ -862,7 +876,7 @@ async fn a_cbz_is_refused_before_asking() {
     let r = send(&s, &me, x, None, Some(Answer::Accepted), &m, &h).await;
     assert_eq!(
         told("send_to_kindle", r.out, "format"),
-        "« Atlas des abysses » est un fichier CBZ ; une Kindle ne prend que l'EPUB ou le PDF."
+        "Je ne peux pas envoyer « Atlas des abysses » : c'est un fichier CBZ, et une Kindle ne prend que l'EPUB ou le PDF."
     );
     assert!(r.asked.is_empty() && sends(&s).await.is_empty());
     assert_eq!(counter(&m, "kavita_mcp_send_skipped_total", "format"), "1");
@@ -875,26 +889,28 @@ async fn a_file_at_exactly_the_limit_is_refused() {
     let k = Kavita::new(&s.uri(), Duration::from_secs(5));
     let x = handle_for(&k, &m, &h, &me, "abysses").await; // 2_202_009 bytes
     let out = send_to_kindle(
-        &k,
-        &m,
-        &h,
-        &Sent::default(),
+        &Post {
+            kavita: &k,
+            metrics: &m,
+            handles: &h,
+            sent: &Sent::default(),
+            limit: 2_202_009,
+        },
         &me,
         SendArgs {
-            handle: x,
+            handles: vec![x],
             kindle: None,
             language: None,
             again: false,
         },
-        2_202_009,
         true,
         |_| async { Answer::Accepted },
         || false,
+        no_hurry,
     )
     .await;
-    assert!(
-        told("send_to_kindle", out, "too_large").starts_with("« Le Bleu des abysses » fait 2,1 Mo")
-    );
+    assert!(told("send_to_kindle", out, "too_large")
+        .starts_with("Je ne peux pas envoyer « Le Bleu des abysses » : il fait 2,1 Mo"));
     assert!(sends(&s).await.is_empty());
     assert_eq!(
         counter(&m, "kavita_mcp_send_skipped_total", "too_large"),
@@ -966,9 +982,9 @@ async fn kavitas_send_errors_map_to_kinds_and_never_echo_the_body() {
             "{err}"
         );
         let said = match status {
-            400 => "Kavita refused to send it. Tell Carol.",
-            401 => "Kavita didn't accept my access. Tell Carol.",
-            _ => "Something went wrong while sending, so I can't tell whether the book left.",
+            400 => "I couldn't send \"Le Bleu des abysses\". Kavita refused the request. Tell Carol.",
+            401 => "I couldn't send \"Le Bleu des abysses\". Kavita didn't accept my access. Tell Carol.",
+            _ => "Something went wrong while sending \"Le Bleu des abysses\", so I can't tell whether it left.",
         };
         assert!(err.starts_with(said), "status {status}: {err}");
         assert_eq!(
@@ -999,7 +1015,7 @@ async fn without_elicitation_nothing_is_resolved_or_sent() {
     let r = send(&s, &me, x, None, None, &m, &h).await;
     assert_eq!(
         told("send_to_kindle", r.out, "cannot_ask"),
-        "This chat cannot ask you to confirm, so nothing was sent."
+        "I can't ask you to confirm in this app, so I haven't sent anything."
     );
     assert_eq!(
         counter(
@@ -1065,19 +1081,21 @@ impl Repeat {
     async fn call(&self, again: bool, answer: impl std::future::Future<Output = ()>) -> Run {
         let asked = std::sync::Mutex::new(Vec::new());
         let args = SendArgs {
-            handle: self.handle.clone(),
+            handles: vec![self.handle.clone()],
             kindle: None,
             language: Some("en".into()),
             again,
         };
         let out = send_to_kindle(
-            &self.k,
-            &self.m,
-            &self.h,
-            &self.sent,
+            &Post {
+                kavita: &self.k,
+                metrics: &self.m,
+                handles: &self.h,
+                sent: &self.sent,
+                limit: LIMIT,
+            },
             &alice(),
             args,
-            LIMIT,
             true,
             |q: String| {
                 asked.lock().unwrap().push(q);
@@ -1087,6 +1105,7 @@ impl Repeat {
                 }
             },
             || false,
+            no_hurry,
         )
         .await;
         Run {
@@ -1115,7 +1134,7 @@ async fn a_book_just_sent_is_not_sent_again_even_when_asked_for() {
         let said = told("send_to_kindle", repeat.out, "already_sent");
         assert!(
             said.starts_with(
-                "I already asked Kavita to send \"Le Bleu des abysses\" to your Kindle \"Kindle d'Alice\" 1 min ago, so I did not send it again.\n"
+                "I already asked Kavita to send \"Le Bleu des abysses\" to your Kindle \"Kindle d'Alice\" 1 min ago, so I'm not sending it again.\n"
             ),
             "{said}"
         );
@@ -1137,7 +1156,7 @@ async fn thirteen_minutes_later_a_repeat_is_refused_unless_it_is_marked() {
     );
     assert!(said.contains("13 min ago"), "{said}");
     assert!(
-        said.contains("for another copy, call send_to_kindle with again: true"),
+        said.contains("for another copy, call send_to_kindle with again: true and the handles of those books alone"),
         "{said}"
     );
     assert!(sends(&r.s).await.is_empty());
@@ -1145,11 +1164,11 @@ async fn thirteen_minutes_later_a_repeat_is_refused_unless_it_is_marked() {
     let marked = r.ask_for_it(true).await;
     assert_eq!(
         marked.asked,
-        vec!["I already asked Kavita to send this book 13 min ago. This would be another copy. Send \"Le Bleu des abysses\" (EPUB, 2.1 MB) to your Kindle \"Kindle d'Alice\"? ✅ to confirm, ❌ to cancel."]
+        vec!["I already asked Kavita to send this book 13 min ago. This would be another copy. Shall I send \"Le Bleu des abysses\" (EPUB, 2.1 MB) to your Kindle \"Kindle d'Alice\"?"]
     );
     assert_eq!(
         told("send_to_kindle", marked.out, "sent"),
-        "Sent. It will be on your Kindle in a few minutes."
+        "I sent \"Le Bleu des abysses\". It will be on your Kindle in a few minutes."
     );
     assert_eq!(sends(&r.s).await.len(), 1);
 }
@@ -1170,7 +1189,10 @@ async fn two_calls_confirmed_together_send_one_copy() {
         said[0].starts_with("I already asked Kavita to send") && said[0].contains("1 min ago"),
         "{said:?}"
     );
-    assert_eq!(said[1], "Sent. It will be on your Kindle in a few minutes.");
+    assert_eq!(
+        said[1],
+        "I sent \"Le Bleu des abysses\". It will be on your Kindle in a few minutes."
+    );
     assert_eq!(sends(&r.s).await.len(), 1);
     assert_eq!((sent(&r.m), r.refused()), ("1".into(), "1".into()));
 }
@@ -1180,7 +1202,10 @@ async fn a_send_kavita_refused_can_be_tried_again_at_once() {
     let r = Repeat::new(400).await;
     for _ in 0..2 {
         let said = refused("send_to_kindle", r.ask_for_it(false).await.out, "failed");
-        assert_eq!(said, "Kavita refused to send it. Tell Carol.");
+        assert_eq!(
+            said,
+            "I couldn't send \"Le Bleu des abysses\". Kavita refused the request. Tell Carol."
+        );
     }
     assert_eq!(sends(&r.s).await.len(), 2);
 }
@@ -1196,7 +1221,7 @@ async fn a_send_that_may_have_gone_out_counts_as_sent() {
             "maybe_sent",
         );
         assert!(
-            said.starts_with("Something went wrong while sending, so I can't tell whether the book left. Check your Kindle in a few minutes.\n"),
+            said.starts_with("Something went wrong while sending \"Le Bleu des abysses\", so I can't tell whether it left. Check your Kindle in a few minutes.\n"),
             "{status}: {said}"
         );
         assert!(r.ask_for_it(false).await.asked.is_empty(), "{status}");

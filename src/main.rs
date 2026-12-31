@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use kavita_mcp::config::Config;
 use kavita_mcp::handles::Handles;
-use kavita_mcp::http::{build_router, App};
+use kavita_mcp::http::{build_router, App, CALL_LIMIT};
 use kavita_mcp::kavita::Kavita;
 use kavita_mcp::library::Shelves;
 use kavita_mcp::metrics::Metrics;
@@ -47,6 +47,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         shelves: Shelves::default(),
         sent,
         send_size_limit: config.send_size_limit,
+        call_limit: CALL_LIMIT,
         identities: config.identities,
     });
 

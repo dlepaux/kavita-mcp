@@ -53,6 +53,12 @@ impl Call {
         }
     }
 
+    /// How long the client has waited so far, the wait for the person included.
+    #[must_use]
+    pub fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+
     /// Waits for the person. That time is theirs, not the server's, and would hide a slow backend.
     pub async fn asking<T>(&self, answer: impl Future<Output = T>) -> T {
         let since = Instant::now();
