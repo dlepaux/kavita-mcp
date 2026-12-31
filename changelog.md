@@ -1,3 +1,13 @@
+## [2.0.0](https://github.com/dlepaux/kavita-mcp/compare/v1.5.0...v2.0.0) (2026-12-31)
+
+### ⚠ BREAKING CHANGES
+
+* send_to_kindle takes `handles`, a list of 1 to 10, instead of `handle`. A call that still gives `handle` is refused.
+
+### Features
+
+* send_to_kindle takes several books and asks once ([#30](https://github.com/dlepaux/kavita-mcp/issues/30)) ([8323d8d](https://github.com/dlepaux/kavita-mcp/commit/8323d8d70310a23cb883d21a8f8c61e55445ab87))
+
 ## [1.5.0](https://github.com/dlepaux/kavita-mcp/compare/v1.4.4...v1.5.0) (2026-12-28)
 
 ### Features
